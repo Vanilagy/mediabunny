@@ -1635,8 +1635,7 @@ test('Video rotation and flip changes', async () => {
 });
 
 test('Audio PCM decoder config changes', async () => {
-	createMockedDecoder(AUDIO);
-	const decoder = new AudioPacketDecoder();
+	const { decoder } = createMockedDecoder(AUDIO);
 	const pcmPacket = new EncodedPacket({
 		data: new Uint8Array(2 * AUDIO_CHANNELS * AUDIO_PACKET_FRAMES),
 		type: 'key',

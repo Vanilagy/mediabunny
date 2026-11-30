@@ -1830,3 +1830,64 @@ export const parseIsoSuffix = (text: string) => {
 
 	return date;
 };
+
+export const THROW_ON_LEAK = Symbol.for('mediabunny:throwOnLeak'); // Defined in the tests for extra strictness
+export const shouldThrowOnLeak = () => (globalThis as Record<symbol, unknown>)[THROW_ON_LEAK] === true;
+
+export class CoderRef<T extends object> {
+	held: T | null = null;
+	weak: WeakRef<T> | { deref: () => T };
+
+	constructor(target: T) {
+		this.weak = typeof WeakRef !== 'undefined'
+			? new WeakRef(target)
+			: { deref: () => target }; // So it at least works
+	}
+
+	deref() {
+		return this.held ?? this.weak.deref();
+	}
+}
+
+export type CoderGcState = {
+	finished: boolean;
+	resources: Set<Closable>;
+	queues: (Closable | null)[][];
+	customCoder: {
+		coder: Closable<MaybePromise<void>>;
+		serializer: CallSerializer;
+	} | null;
+};
+
+type Closable<T = void> = { close(): T };
+
+export const createCoderGcRegistry = (leakMessage: string) => {
+	if (typeof FinalizationRegistry === 'undefined') {
+		return null;
+	}
+
+	return new FinalizationRegistry<CoderGcState>((state) => {
+		for (const resource of state.resources) {
+			resource.close();
+		}
+		for (const queue of state.queues) {
+			for (const item of queue) {
+				item?.close();
+			}
+		}
+		if (state.customCoder) {
+			const { coder, serializer } = state.customCoder;
+			void serializer.call(() => coder.close()).catch(() => {});
+		}
+
+		if (state.finished) {
+			return;
+		}
+
+		if (shouldThrowOnLeak()) {
+			throw new Error(leakMessage);
+		}
+
+		Logging._error(leakMessage);
+	});
+};

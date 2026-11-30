@@ -58,6 +58,9 @@ import {
 	binarySearchLessOrEqual,
 	CallSerializer,
 	clamp,
+	CoderGcState,
+	CoderRef,
+	createCoderGcRegistry,
 	createWorker,
 	DeepReadonly,
 	floorToDivisor,
@@ -1149,6 +1152,11 @@ type PendingSample<MediaSample extends VideoSample | AudioSample> = {
 	encodeOptions: VideoEncoderEncodeOptions | undefined;
 };
 
+const encoderGcRegistry = createCoderGcRegistry(
+	'An encoder was garbage collected without first being closed. For proper resource management, make sure to'
+	+ ' call close() on all your encoders as soon as you\'re done using them.',
+);
+
 export abstract class SampleEncoder<
 	MediaSample extends VideoSample | AudioSample,
 > {
@@ -1195,6 +1203,21 @@ export abstract class SampleEncoder<
 	/** @internal */
 	abstract _highWaterMark: number;
 
+	// State needed for proper cleanup on GC
+	/** @internal */
+	_selfRef = new CoderRef(this);
+	/** @internal */
+	_gcState: CoderGcState = {
+		finished: false,
+		resources: new Set(),
+		queues: [],
+		customCoder: null,
+	};
+
+	constructor() {
+		encoderGcRegistry?.register(this, this._gcState);
+	}
+
 	get pushable() {
 		return this._pushable;
 	}
@@ -1230,11 +1253,14 @@ export abstract class SampleEncoder<
 
 		const resolver = promiseWithResolvers<EncodedPacket | null>();
 		this._pendingPulls.push(resolver);
+		this._updateSelfRef();
 
 		return resolver.promise;
 	}
 
 	end() {
+		this._gcState.finished = true;
+
 		if (this._pushable) {
 			this._pushable = false;
 			this._pendingInputs.push(null);
@@ -1245,6 +1271,8 @@ export abstract class SampleEncoder<
 	}
 
 	close() {
+		this._gcState.finished = true;
+
 		if (!this._pullable) {
 			return;
 		}
@@ -1256,6 +1284,7 @@ export abstract class SampleEncoder<
 			pendingPull.reject(new CoderClosedError('The encoder was closed during a pending pull.'));
 		}
 		this._pendingPulls.length = 0;
+		this._updateSelfRef();
 
 		this._abort();
 	}
@@ -1293,7 +1322,9 @@ export abstract class SampleEncoder<
 			this._validateSample(sample);
 
 			// Clone the sample to isolate it from whatever the outside does to it next. WebCodecs does the same
-			this._pendingInputs.push({ sample: sample.clone() as MediaSample, encodeOptions });
+			const clone = sample.clone() as MediaSample;
+			this._pendingInputs.push({ sample: clone, encodeOptions });
+			this._gcState.resources.add(clone);
 		} else {
 			this._resetSampleValidation();
 			this._pendingInputs.push(null);
@@ -1306,6 +1337,8 @@ export abstract class SampleEncoder<
 		}
 
 		this._backpressure ??= promiseWithResolvers();
+		this._updateSelfRef();
+
 		return this._backpressure.promise;
 	}
 
@@ -1328,6 +1361,7 @@ export abstract class SampleEncoder<
 					} finally {
 						this._sampleInFlight = false;
 						input.sample.close();
+						this._gcState.resources.delete(input.sample);
 					}
 				} else {
 					// The flush queued by end() is always the last input
@@ -1356,6 +1390,7 @@ export abstract class SampleEncoder<
 								pendingPull.reject(new Error('Cannot pull past the end of the encoder.'));
 							}
 							this._pendingPulls.length = 0;
+							this._updateSelfRef();
 						} else {
 							this._results.push(null);
 						}
@@ -1377,6 +1412,7 @@ export abstract class SampleEncoder<
 	async _waitForRoom() {
 		while (this._getAdmittedQueueSize() >= this._highWaterMark && !this._released) {
 			this._room ??= promiseWithResolvers();
+			this._updateSelfRef();
 			await this._room.promise;
 		}
 	}
@@ -1391,6 +1427,7 @@ export abstract class SampleEncoder<
 		this._room = null;
 
 		this._releaseBackpressureIfPossible();
+		this._updateSelfRef();
 	}
 
 	/** @internal */
@@ -1448,6 +1485,7 @@ export abstract class SampleEncoder<
 		const pendingPull = this._pendingPulls.shift();
 		if (pendingPull) {
 			pendingPull.resolve(result);
+			this._updateSelfRef();
 		} else {
 			this._results.push(result);
 		}
@@ -1458,6 +1496,7 @@ export abstract class SampleEncoder<
 		if (this._backpressure && this._getQueueSize() < this._highWaterMark) {
 			this._backpressure.resolve();
 			this._backpressure = null;
+			this._updateSelfRef();
 		}
 	}
 
@@ -1479,6 +1518,7 @@ export abstract class SampleEncoder<
 			return;
 		}
 
+		this._gcState.finished = true;
 		this._error = error;
 		this._hasError = true;
 
@@ -1489,6 +1529,7 @@ export abstract class SampleEncoder<
 			pendingPull.reject(error);
 		}
 		this._pendingPulls.length = 0;
+		this._updateSelfRef();
 
 		this._abort();
 	}
@@ -1514,6 +1555,8 @@ export abstract class SampleEncoder<
 
 		this._released = true;
 		this._releasePromise = this._releaseEncoder();
+		this._gcState.resources.clear();
+		this._gcState.customCoder = null;
 
 		this._backpressure?.resolve();
 		this._backpressure = null;
@@ -1522,6 +1565,19 @@ export abstract class SampleEncoder<
 		this._generator = null;
 		this._generatorDrained?.resolve();
 		this._generatorDrained = null;
+		this._updateSelfRef();
+	}
+
+	/** @internal */
+	_updateSelfRef() {
+		// Whoever waits on this encoder, including its own input processing, must still be woken up by the codec, even
+		// when nothing else references the encoder. Waiting for room only ends on its own while the codec still has
+		// work queued, and holding on any longer would keep abandoned encoders alive, since browsers keep configured
+		// codecs alive.
+		this._selfRef.held = this._pendingPulls.length > 0
+			|| ((this._backpressure || this._room) && this._getEncoderQueueSize() > 0)
+			? this
+			: null;
 	}
 }
 
@@ -1622,6 +1678,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 
 		this._config = options;
 		this._highWaterMark = options.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
+		this._gcState.queues.push(this._alphaFrameQueue);
 	}
 
 	push(sample: VideoSample | null, encodeOptions?: VideoEncoderEncodeOptions) {
@@ -1742,8 +1799,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 				if (this._frameRateLastSample) {
 					if (alignedTimestamp <= this._frameRateLastTimestamp) {
 						// Same frame rate slot, replace stored sample with the newer one
-						this._frameRateLastSample.close();
-						this._frameRateLastSample = sample.clone();
+						this._setFrameRateLastSample(sample.clone());
 						this._frameRateLastEndTimestamp = originalEndTimestamp;
 						return;
 					}
@@ -1759,8 +1815,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 				sample.setTimestamp(alignedTimestamp);
 				sample.setDuration(1 / frameRate);
 
-				this._frameRateLastSample?.close();
-				this._frameRateLastSample = sample.clone();
+				this._setFrameRateLastSample(sample.clone());
 				this._frameRateLastTimestamp = alignedTimestamp;
 				this._frameRateLastEndTimestamp = originalEndTimestamp;
 			}
@@ -1783,8 +1838,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 				return;
 			}
 
-			this._frameRateLastSample.close();
-			this._frameRateLastSample = null;
+			this._setFrameRateLastSample(null);
 		}
 
 		if (this._released) {
@@ -2027,7 +2081,10 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 							videoFrame.close();
 						}
 					} else {
-						this._splitter ??= new ColorAlphaSplitter();
+						if (!this._splitter) {
+							this._splitter = new ColorAlphaSplitter();
+							this._gcState.resources.add(this._splitter);
+						}
 
 						// The splitter takes ownership, so no need to close the frame ourselves
 						const { colorFrame, alphaFrame } = await this._splitter.split(videoFrame);
@@ -2077,10 +2134,13 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 		let selected: VideoEncoderConfigCandidate | null = null;
 		let MatchingCustomEncoder: (typeof customVideoEncoders)[number] | undefined;
 
+		// The closures below must not capture the config, since it may reference this encoder
+		const codec = config.codec;
+
 		for (const candidate of candidates) {
 			const candidateConfig = candidate.config;
 
-			MatchingCustomEncoder = customVideoEncoders.find(x => x.supports(config.codec, candidateConfig));
+			MatchingCustomEncoder = customVideoEncoders.find(x => x.supports(codec, candidateConfig));
 			if (MatchingCustomEncoder) {
 				selected = candidate;
 				break;
@@ -2171,10 +2231,13 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 		};
 
 		if (MatchingCustomEncoder) {
+			// The callbacks below must only reach this encoder through its ref, so that they don't keep it alive
+			const sampleEncoderRef = this._selfRef;
+
 			// @ts-expect-error "Can't create instance of abstract class 🤓"
 			const customEncoder = new MatchingCustomEncoder() as CustomVideoEncoder;
 			// @ts-expect-error It's technically readonly
-			customEncoder.codec = config.codec;
+			customEncoder.codec = codec;
 			// @ts-expect-error It's technically readonly
 			customEncoder.config = encoderConfig;
 			// @ts-expect-error It's technically readonly
@@ -2189,24 +2252,33 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 					throw new TypeError('The packet passed to onPacket must not have an audio decoder config.');
 				}
 
+				const sampleEncoder = sampleEncoderRef.deref();
+				if (!sampleEncoder) {
+					return;
+				}
+
 				// The decoder config in the metadata takes precedence over the packet's
-				const decoderConfig = this._resolveDecoderConfig(
+				const decoderConfig = sampleEncoder._resolveDecoderConfig(
 					meta?.decoderConfig ? { ...meta.decoderConfig, type: 'video' } : packet.decoderConfig,
 				);
 				if (packet.decoderConfig !== decoderConfig) {
 					packet = packet.clone({ decoderConfig });
 				}
 
-				if (this._emitPacket(packet)) {
-					config.onEncodedPacket?.(packet, meta);
+				if (sampleEncoder._emitPacket(packet)) {
+					sampleEncoder._config.onEncodedPacket?.(packet, meta);
 				}
 			};
 			// @ts-expect-error It's technically readonly
 			customEncoder.onError = (error) => {
-				this._handleError(error);
+				sampleEncoderRef.deref()?._handleError(error);
 			};
 
 			this._customEncoder = customEncoder;
+			this._gcState.customCoder = {
+				coder: customEncoder,
+				serializer: this._customEncoderCallSerializer,
+			};
 			await this._customEncoderCallSerializer.call(() => customEncoder.init());
 		} else {
 			this._createWebCodecsEncoders();
@@ -2223,8 +2295,12 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 		if (this._encoder.state !== 'closed') {
 			this._encoder.close();
 		}
-		if (this._alphaEncoder && this._alphaEncoder.state !== 'closed') {
-			this._alphaEncoder.close();
+		this._gcState.resources.delete(this._encoder);
+		if (this._alphaEncoder) {
+			if (this._alphaEncoder.state !== 'closed') {
+				this._alphaEncoder.close();
+			}
+			this._gcState.resources.delete(this._alphaEncoder);
 		}
 
 		this._alphaFrameQueue.forEach(x => x?.close());
@@ -2251,33 +2327,46 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 		let encodedAlphaChunkCount = 0;
 		let alphaEncoderQueue = 0;
 
+		// The callbacks below must only reach this encoder through its ref, so that they don't keep it alive
+		const sampleEncoderRef = this._selfRef;
+
 		const handleError = (error: DOMException, stack: string | undefined) => {
+			const sampleEncoder = sampleEncoderRef.deref();
+			if (!sampleEncoder) {
+				return;
+			}
+
 			if (isCodecReclaimedError(error)) {
-				this._encodersReclaimed = true;
+				sampleEncoder._encodersReclaimed = true;
 				return;
 			}
 
 			error.stack = stack; // Provide a more useful stack trace, the default one sucks
-			this._handleError(error);
+			sampleEncoder._handleError(error);
 		};
 
 		const stack = new Error('Encoding error').stack;
 
 		const encoder = new VideoEncoder({
 			output: (chunk, meta) => {
+				const sampleEncoder = sampleEncoderRef.deref();
+				if (!sampleEncoder) {
+					return;
+				}
+
 				try {
-					if (!this._alphaEncoder) {
+					if (!sampleEncoder._alphaEncoder) {
 						// We're done
-						this._handleChunks(chunk, null, meta);
+						sampleEncoder._handleChunks(chunk, null, meta);
 						return;
 					}
 
-					const alphaFrame = this._alphaFrameQueue.shift();
+					const alphaFrame = sampleEncoder._alphaFrameQueue.shift();
 					assert(alphaFrame !== undefined);
 
 					if (alphaFrame) {
-						this._alphaEncoder.encode(alphaFrame, {
-							...this._defaultEncodeOptions,
+						sampleEncoder._alphaEncoder.encode(alphaFrame, {
+							...sampleEncoder._defaultEncodeOptions,
 							// Crucial: The alpha frame is forced to be a key frame whenever the color frame
 							// also is. Without this, playback can glitch and even crash in some browsers.
 							// This is the reason why the two encoders are wired in series and not in parallel.
@@ -2290,7 +2379,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 						// There was no alpha component for this frame
 						if (alphaEncoderQueue === 0) {
 							// No pending alpha encodes either, so we're done
-							this._handleChunks(chunk, null, meta);
+							sampleEncoder._handleChunks(chunk, null, meta);
 						} else {
 							// There are still alpha encodes pending, so we can't add the packet immediately since
 							// we'd end up with out-of-order packets. Instead, let's queue a null alpha chunk to be
@@ -2300,16 +2389,17 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 						}
 					}
 				} catch (error) {
-					this._handleError(error);
+					sampleEncoder._handleError(error);
 				}
 			},
 			error: error => handleError(error, stack),
 		});
 		encoder.addEventListener('dequeue', () => {
-			this._handleDequeue();
+			sampleEncoderRef.deref()?._handleDequeue();
 		});
 		encoder.configure(encoderConfig);
 		this._encoder = encoder;
+		this._gcState.resources.add(encoder);
 
 		if (this._config.alpha === 'keep') {
 			const stack = new Error('Encoding error').stack;
@@ -2319,6 +2409,11 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 				// We ignore the alpha chunk's metadata
 				// eslint-disable-next-line @typescript-eslint/no-unused-vars
 				output: (chunk, meta) => {
+					const sampleEncoder = sampleEncoderRef.deref();
+					if (!sampleEncoder) {
+						return;
+					}
+
 					try {
 						alphaEncoderQueue--;
 
@@ -2326,7 +2421,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 						const colorChunk = colorChunkQueue.shift();
 						assert(colorChunk !== undefined);
 
-						this._handleChunks(colorChunk.chunk, chunk, colorChunk.meta);
+						sampleEncoder._handleChunks(colorChunk.chunk, chunk, colorChunk.meta);
 
 						// See if there are any null alpha chunks queued up
 						encodedAlphaChunkCount++;
@@ -2338,15 +2433,16 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 							const colorChunk = colorChunkQueue.shift();
 							assert(colorChunk !== undefined);
 
-							this._handleChunks(colorChunk.chunk, null, colorChunk.meta);
+							sampleEncoder._handleChunks(colorChunk.chunk, null, colorChunk.meta);
 						}
 					} catch (error) {
-						this._handleError(error);
+						sampleEncoder._handleError(error);
 					}
 				},
 				error: error => handleError(error, stack),
 			});
 			this._alphaEncoder.configure(encoderConfig);
+			this._gcState.resources.add(this._alphaEncoder);
 		}
 	}
 
@@ -2488,9 +2584,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 	_releaseEncoder() {
 		const closePromise = this._closeEncoders();
 		this._splitter?.close();
-
-		this._frameRateLastSample?.close();
-		this._frameRateLastSample = null;
+		this._setFrameRateLastSample(null);
 
 		return closePromise;
 	}
@@ -2504,18 +2598,21 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 			closePromise = this._customEncoderCallSerializer
 				.call(() => customEncoder.close())
 				.catch(() => {});
+			this._gcState.customCoder = null;
 			this._customEncoder = null;
 		}
 		if (this._encoder) {
 			if (this._encoder.state !== 'closed') {
 				this._encoder.close();
 			}
+			this._gcState.resources.delete(this._encoder);
 			this._encoder = null;
 		}
 		if (this._alphaEncoder) {
 			if (this._alphaEncoder.state !== 'closed') {
 				this._alphaEncoder.close();
 			}
+			this._gcState.resources.delete(this._alphaEncoder);
 			this._alphaEncoder = null;
 		}
 
@@ -2527,6 +2624,19 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 		this._encodersReclaimed = false;
 
 		return closePromise;
+	}
+
+	/** @internal */
+	_setFrameRateLastSample(sample: VideoSample | null) {
+		if (this._frameRateLastSample) {
+			this._frameRateLastSample.close();
+			this._gcState.resources.delete(this._frameRateLastSample);
+		}
+
+		this._frameRateLastSample = sample;
+		if (sample) {
+			this._gcState.resources.add(sample);
+		}
 	}
 }
 
@@ -3212,13 +3322,18 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 		});
 		config.onEncoderConfig?.(encoderConfig);
 
-		const MatchingCustomEncoder = customAudioEncoders.find(x => x.supports(config.codec, encoderConfig));
+		// The closures below must not capture the config, since it may reference this encoder, and they must not keep
+		// this encoder alive either, so that it can be collected once abandoned
+		const codec = config.codec;
+		const sampleEncoderRef = this._selfRef;
+
+		const MatchingCustomEncoder = customAudioEncoders.find(x => x.supports(codec, encoderConfig));
 
 		if (MatchingCustomEncoder) {
 			// @ts-expect-error "Can't create instance of abstract class 🤓"
 			const customEncoder = new MatchingCustomEncoder() as CustomAudioEncoder;
 			// @ts-expect-error It's technically readonly
-			customEncoder.codec = config.codec;
+			customEncoder.codec = codec;
 			// @ts-expect-error It's technically readonly
 			customEncoder.config = encoderConfig;
 			// @ts-expect-error It's technically readonly
@@ -3233,24 +3348,33 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 					throw new TypeError('The packet passed to onPacket must not have a video decoder config.');
 				}
 
+				const sampleEncoder = sampleEncoderRef.deref();
+				if (!sampleEncoder) {
+					return;
+				}
+
 				// The decoder config in the metadata takes precedence over the packet's
-				const decoderConfig = this._resolveDecoderConfig(
+				const decoderConfig = sampleEncoder._resolveDecoderConfig(
 					meta?.decoderConfig ? { ...meta.decoderConfig, type: 'audio' } : packet.decoderConfig,
 				);
 				if (packet.decoderConfig !== decoderConfig) {
 					packet = packet.clone({ decoderConfig });
 				}
 
-				if (this._emitPacket(packet)) {
-					config.onEncodedPacket?.(packet, meta);
+				if (sampleEncoder._emitPacket(packet)) {
+					sampleEncoder._config.onEncodedPacket?.(packet, meta);
 				}
 			};
 			// @ts-expect-error It's technically readonly
 			customEncoder.onError = (error) => {
-				this._handleError(error);
+				sampleEncoderRef.deref()?._handleError(error);
 			};
 
 			this._customEncoder = customEncoder;
+			this._gcState.customCoder = {
+				coder: customEncoder,
+				serializer: this._customEncoderCallSerializer,
+			};
 			await this._customEncoderCallSerializer.call(() => customEncoder.init());
 		} else if ((PCM_AUDIO_CODECS as readonly string[]).includes(config.codec)) {
 			this._isPcmEncoder = true;
@@ -3284,38 +3408,46 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 			const stack = new Error('Encoding error').stack;
 			const encoder = new AudioEncoder({
 				output: (chunk, meta) => {
+					const sampleEncoder = sampleEncoderRef.deref();
+					if (!sampleEncoder) {
+						return;
+					}
+
 					try {
 						if (meta?.decoderConfig) {
-							fixAudioDecoderConfig(config.codec, encoderConfig, meta.decoderConfig);
+							fixAudioDecoderConfig(codec, encoderConfig, meta.decoderConfig);
 
 							// We want Opus packet timestamps to include the pre-skip
-							if (config.codec === 'opus' && meta.decoderConfig.description) {
+							if (codec === 'opus' && meta.decoderConfig.description) {
 								const description = toUint8Array(meta.decoderConfig.description);
 								const { preSkip } = parseOpusIdentificationHeader(description);
-								this._opusPreSkip = preSkip / OPUS_SAMPLE_RATE;
+								sampleEncoder._opusPreSkip = preSkip / OPUS_SAMPLE_RATE;
 							}
 						}
 
 						const chunkTimestamp = chunk.timestamp / 1e6;
 
 						let timestamp: number;
-						if (this._segmentIndex === 0) {
+						if (sampleEncoder._segmentIndex === 0) {
 							// Firefox only offsets the very first timestamp by the pre-skip
-							const opusPreSkip = isFirefox() && this._emittedPacketCount > 0 ? 0 : this._opusPreSkip;
+							const opusPreSkip = isFirefox() && sampleEncoder._emittedPacketCount > 0
+								? 0
+								: sampleEncoder._opusPreSkip;
 							timestamp = chunkTimestamp - opusPreSkip;
 						} else {
 							// After a flush, the run is anchored on its first sample. Firefox needs this, since it
 							// keeps counting from where it left off instead of following the input timestamps.
 							// See https://bugzilla.mozilla.org/show_bug.cgi?id=2098500
-							if (this._emittedPacketCount === 0) {
-								assert(this._segmentStartTimestamp !== null);
-								this._segmentTimestampOffset
-									= this._segmentStartTimestamp - this._opusPreSkip - chunkTimestamp;
+							if (sampleEncoder._emittedPacketCount === 0) {
+								assert(sampleEncoder._segmentStartTimestamp !== null);
+								sampleEncoder._segmentTimestampOffset = sampleEncoder._segmentStartTimestamp
+									- sampleEncoder._opusPreSkip
+									- chunkTimestamp;
 							}
 
-							timestamp = chunkTimestamp + this._segmentTimestampOffset;
+							timestamp = chunkTimestamp + sampleEncoder._segmentTimestampOffset;
 						}
-						timestamp -= this._primingShift;
+						timestamp -= sampleEncoder._primingShift;
 
 						const data = new Uint8Array(chunk.byteLength);
 						chunk.copyTo(data);
@@ -3327,17 +3459,17 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 							type: chunk.type as PacketType,
 							timestamp: roundToDivisor(timestamp, encoderConfig.sampleRate),
 							duration: roundToDivisor((chunk.duration ?? 0) / 1e6, encoderConfig.sampleRate),
-							decoderConfig: this._resolveDecoderConfig(
+							decoderConfig: sampleEncoder._resolveDecoderConfig(
 								meta?.decoderConfig ? { ...meta.decoderConfig, type: 'audio' } : null,
 							),
 						});
 
-						this._emittedPacketCount++;
-						if (this._emitPacket(packet)) {
-							config.onEncodedPacket?.(packet, meta);
+						sampleEncoder._emittedPacketCount++;
+						if (sampleEncoder._emitPacket(packet)) {
+							sampleEncoder._config.onEncodedPacket?.(packet, meta);
 						}
 					} catch (error) {
-						this._handleError(error);
+						sampleEncoder._handleError(error);
 					}
 				},
 				error: (error) => {
@@ -3345,14 +3477,15 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 					// practice
 
 					error.stack = stack; // Provide a more useful stack trace
-					this._handleError(error);
+					sampleEncoderRef.deref()?._handleError(error);
 				},
 			});
 			encoder.addEventListener('dequeue', () => {
-				this._handleDequeue();
+				sampleEncoderRef.deref()?._handleDequeue();
 			});
 			encoder.configure(encoderConfig);
 			this._encoder = encoder;
+			this._gcState.resources.add(encoder);
 		}
 
 		this._encoderParams = { numberOfChannels, sampleRate };
@@ -3548,12 +3681,14 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 			closePromise = this._customEncoderCallSerializer
 				.call(() => customEncoder.close())
 				.catch(() => {});
+			this._gcState.customCoder = null;
 			this._customEncoder = null;
 		}
 		if (this._encoder) {
 			if (this._encoder.state !== 'closed') {
 				this._encoder.close();
 			}
+			this._gcState.resources.delete(this._encoder);
 			this._encoder = null;
 		}
 

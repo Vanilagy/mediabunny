@@ -61,7 +61,10 @@ import {
 	CallSerializer,
 	clamp,
 	COLOR_PRIMARIES_MAP,
+	CoderGcState,
+	CoderRef,
 	colorSpaceIsComplete,
+	createCoderGcRegistry,
 	createWorker,
 	DeepReadonly,
 	getInt24,
@@ -603,6 +606,11 @@ export class CoderClosedError extends Error {
 	}
 }
 
+const decoderGcRegistry = createCoderGcRegistry(
+	'A decoder was garbage collected without first being closed. For proper resource management, make sure to call'
+	+ ' close() on all your decoders as soon as you\'re done using them.',
+);
+
 export abstract class PacketDecoder<
 	MediaSample extends VideoSample | AudioSample,
 > {
@@ -638,6 +646,21 @@ export abstract class PacketDecoder<
 	_released = false;
 	/** @internal */
 	_finishedResolver = promiseWithResolvers();
+
+	// State needed for proper cleanup on GC
+	/** @internal */
+	_selfRef = new CoderRef(this);
+	/** @internal */
+	_gcState: CoderGcState = {
+		finished: false,
+		resources: new Set(),
+		queues: [this._results],
+		customCoder: null,
+	};
+
+	constructor() {
+		decoderGcRegistry?.register(this, this._gcState);
+	}
 
 	get pushable() {
 		return this._pushable;
@@ -718,6 +741,8 @@ export abstract class PacketDecoder<
 		}
 
 		this._backpressure ??= promiseWithResolvers();
+		this._updateSelfRef();
+
 		return this._backpressure.promise;
 	}
 
@@ -746,11 +771,14 @@ export abstract class PacketDecoder<
 
 		const resolver = promiseWithResolvers<MediaSample | null>();
 		this._pendingPulls.push(resolver);
+		this._updateSelfRef();
 
 		return resolver.promise;
 	}
 
 	end() {
+		this._gcState.finished = true;
+
 		if (this._pushable) {
 			this._pushable = false;
 			this._pendingInputs.push(null);
@@ -761,6 +789,8 @@ export abstract class PacketDecoder<
 	}
 
 	close() {
+		this._gcState.finished = true;
+
 		if (!this._pullable) {
 			return;
 		}
@@ -775,6 +805,7 @@ export abstract class PacketDecoder<
 			pendingPull.reject(new CoderClosedError('The decoder was closed during a pending pull.'));
 		}
 		this._pendingPulls.length = 0;
+		this._updateSelfRef();
 
 		this._abort();
 	}
@@ -895,6 +926,7 @@ export abstract class PacketDecoder<
 				pendingPull.reject(new Error('Cannot pull past the end of the decoder.'));
 			}
 			this._pendingPulls.length = 0;
+			this._updateSelfRef();
 		} else {
 			this._results.push(null);
 		}
@@ -908,6 +940,7 @@ export abstract class PacketDecoder<
 			this._backpressure.resolve();
 			this._backpressure = null;
 		}
+		this._updateSelfRef();
 	}
 
 	/** @internal */
@@ -925,6 +958,7 @@ export abstract class PacketDecoder<
 		const pendingPull = this._pendingPulls.shift();
 		if (pendingPull) {
 			pendingPull.resolve(result);
+			this._updateSelfRef();
 		} else {
 			this._results.push(result);
 		}
@@ -946,6 +980,7 @@ export abstract class PacketDecoder<
 			return;
 		}
 
+		this._gcState.finished = true;
 		this._error = error;
 		this._hasError = true;
 
@@ -956,6 +991,7 @@ export abstract class PacketDecoder<
 			pendingPull.reject(error);
 		}
 		this._pendingPulls.length = 0;
+		this._updateSelfRef();
 
 		this._abort();
 	}
@@ -977,9 +1013,23 @@ export abstract class PacketDecoder<
 
 		this._released = true;
 		this._releaseDecoder();
+		this._gcState.resources.clear();
+		this._gcState.customCoder = null;
 
 		this._backpressure?.resolve();
 		this._backpressure = null;
+		this._updateSelfRef();
+	}
+
+	/** @internal */
+	_updateSelfRef() {
+		// Whoever waits on this decoder must still be woken up by the codec, even when nothing else references the
+		// decoder. Backpressure only lifts on its own while the codec still has work queued, and holding on any longer
+		// would keep abandoned decoders alive, since browsers keep configured codecs alive.
+		this._selfRef.held = this._pendingPulls.length > 0
+			|| (this._backpressure && this._getDecoderQueueSize() > 0)
+			? this
+			: null;
 	}
 }
 
@@ -1061,6 +1111,7 @@ export class VideoPacketDecoder extends PacketDecoder<VideoSample> {
 
 		this._options = options;
 		this._highWaterMark = options.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
+		this._gcState.queues.push(this._colorQueue, this._alphaQueue, this._sampleQueue);
 	}
 
 	/** @internal */
@@ -1085,16 +1136,21 @@ export class VideoPacketDecoder extends PacketDecoder<VideoSample> {
 		this._rotation = (alignedRotation - 360 * Math.floor(alignedRotation / 360)) as Rotation;
 		this._flip = flip ?? false;
 
+		// The callbacks below must only reach this decoder through its ref, so that they don't keep it alive
+		const packetDecoderRef = this._selfRef;
+
 		// Decoders of the previous config are torn down, except for the main WebCodecs decoder, which gets reconfigured
 		if (this._customDecoder) {
 			const customDecoder = this._customDecoder;
 			void this._customDecoderCallSerializer
 				.call(() => customDecoder.close())
 				.catch(() => {});
+			this._gcState.customCoder = null;
 			this._customDecoder = null;
 		}
 		if (this._alphaDecoder) {
 			this._alphaDecoder.close();
+			this._gcState.resources.delete(this._alphaDecoder);
 			this._alphaDecoder = null;
 		}
 
@@ -1107,31 +1163,43 @@ export class VideoPacketDecoder extends PacketDecoder<VideoSample> {
 		if (MatchingCustomDecoder) {
 			if (this._decoder) {
 				this._decoder.close();
+				this._gcState.resources.delete(this._decoder);
 				this._decoder = null;
 			}
 
 			// @ts-expect-error "Can't create instance of abstract class 🤓"
-			this._customDecoder = new MatchingCustomDecoder() as CustomVideoDecoder;
+			const customDecoder = new MatchingCustomDecoder() as CustomVideoDecoder;
 			// @ts-expect-error It's technically readonly
-			this._customDecoder.codec = codec;
+			customDecoder.codec = codec;
 			// @ts-expect-error It's technically readonly
-			this._customDecoder.config = customDecoderConfig;
+			customDecoder.config = customDecoderConfig;
 			// @ts-expect-error It's technically readonly
-			this._customDecoder.onSample = (sample) => {
+			customDecoder.onSample = (sample) => {
 				if (!(sample instanceof VideoSample)) {
 					throw new TypeError('The argument passed to onSample must be a VideoSample.');
 				}
 
-				this._finalizeAndEmitSample(sample);
+				const packetDecoder = packetDecoderRef.deref();
+				if (!packetDecoder) {
+					sample.close();
+					return;
+				}
+
+				packetDecoder._finalizeAndEmitSample(sample);
 			};
 			// @ts-expect-error It's technically readonly
-			this._customDecoder.onError = (error) => {
-				this._handleError(error);
+			customDecoder.onError = (error) => {
+				packetDecoderRef.deref()?._handleError(error);
 			};
 
+			this._customDecoder = customDecoder;
+			this._gcState.customCoder = {
+				coder: customDecoder,
+				serializer: this._customDecoderCallSerializer,
+			};
 			void this._customDecoderCallSerializer
-				.call(() => this._customDecoder!.init())
-				.catch(error => this._handleError(error));
+				.call(() => customDecoder.init())
+				.catch(error => packetDecoderRef.deref()?._handleError(error));
 		} else {
 			if (isChromium()) {
 				if (codec === 'avc' && this._decoderConfig.description) {
@@ -1192,36 +1260,41 @@ export class VideoPacketDecoder extends PacketDecoder<VideoSample> {
 			if (this._decoder) {
 				this._decoder.reset();
 			} else {
-				const colorHandler = (frame: VideoFrame) => {
-					if (this._alphaQueue.length > 0) {
-						// Even when no alpha data is present (most of the time), there will be nulls in this queue
-						const alphaFrame = this._alphaQueue.shift();
-						assert(alphaFrame !== undefined);
-
-						void this._mergeAlpha(frame, alphaFrame);
-					} else {
-						this._colorQueue.push(frame);
-					}
-				};
-
 				const stack = new Error('Decoding error').stack;
 
 				this._decoder = new VideoDecoder({
 					output: (frame) => {
+						const packetDecoder = packetDecoderRef.deref();
+						if (!packetDecoder) {
+							frame.close();
+							return;
+						}
+
 						try {
-							colorHandler(this._copyFrameIfNeeded(frame));
+							const colorFrame = packetDecoder._copyFrameIfNeeded(frame);
+							if (packetDecoder._alphaQueue.length > 0) {
+								// Even when no alpha data is present (most of the time), there will be nulls in this
+								// queue
+								const alphaFrame = packetDecoder._alphaQueue.shift();
+								assert(alphaFrame !== undefined);
+
+								void packetDecoder._mergeAlpha(colorFrame, alphaFrame);
+							} else {
+								packetDecoder._colorQueue.push(colorFrame);
+							}
 						} catch (error) {
-							this._handleError(error);
+							packetDecoder._handleError(error);
 						}
 					},
 					error: (error) => {
 						error.stack = stack; // Provide a more useful stack trace, the default one sucks
-						this._handleError(error);
+						packetDecoderRef.deref()?._handleError(error);
 					},
 				});
 				this._decoder.addEventListener('dequeue', () => {
-					this._handleDequeue();
+					packetDecoderRef.deref()?._handleDequeue();
 				});
+				this._gcState.resources.add(this._decoder);
 			}
 
 			this._decoder.configure(this._decoderConfig);
@@ -1345,59 +1418,66 @@ export class VideoPacketDecoder extends PacketDecoder<VideoSample> {
 
 		if (!this._merger) {
 			this._merger = new ColorAlphaMerger();
+			this._gcState.resources.add(this._merger);
 		}
 
 		// Check if we need to set up the alpha decoder
 		if (!this._alphaDecoder) {
-			const alphaHandler = (frame: VideoFrame) => {
-				if (this._colorQueue.length > 0) {
-					const colorFrame = this._colorQueue.shift();
-					assert(colorFrame !== undefined);
-
-					void this._mergeAlpha(colorFrame, frame);
-				} else {
-					this._alphaQueue.push(frame);
-				}
-
-				// Check if any null frames have been queued for this point
-				this._decodedAlphaChunkCount++;
-				while (
-					this._nullAlphaFrameQueue.length > 0
-					&& this._nullAlphaFrameQueue[0] === this._decodedAlphaChunkCount
-				) {
-					this._nullAlphaFrameQueue.shift();
-
-					if (this._colorQueue.length > 0) {
-						const colorFrame = this._colorQueue.shift();
-						assert(colorFrame !== undefined);
-
-						void this._mergeAlpha(colorFrame, null);
-					} else {
-						this._alphaQueue.push(null);
-					}
-				}
-
-				this._alphaDecoderQueueSize--;
-			};
-
+			// The callbacks below must only reach this decoder through its ref, so that they don't keep it alive
+			const packetDecoderRef = this._selfRef;
 			const stack = new Error('Decoding error').stack;
 
 			this._alphaDecoder = new VideoDecoder({
 				output: (frame) => {
+					const packetDecoder = packetDecoderRef.deref();
+					if (!packetDecoder) {
+						frame.close();
+						return;
+					}
+
 					try {
-						alphaHandler(this._copyFrameIfNeeded(frame));
+						const alphaFrame = packetDecoder._copyFrameIfNeeded(frame);
+						if (packetDecoder._colorQueue.length > 0) {
+							const colorFrame = packetDecoder._colorQueue.shift();
+							assert(colorFrame !== undefined);
+
+							void packetDecoder._mergeAlpha(colorFrame, alphaFrame);
+						} else {
+							packetDecoder._alphaQueue.push(alphaFrame);
+						}
+
+						// Check if any null frames have been queued for this point
+						packetDecoder._decodedAlphaChunkCount++;
+						while (
+							packetDecoder._nullAlphaFrameQueue.length > 0
+							&& packetDecoder._nullAlphaFrameQueue[0] === packetDecoder._decodedAlphaChunkCount
+						) {
+							packetDecoder._nullAlphaFrameQueue.shift();
+
+							if (packetDecoder._colorQueue.length > 0) {
+								const colorFrame = packetDecoder._colorQueue.shift();
+								assert(colorFrame !== undefined);
+
+								void packetDecoder._mergeAlpha(colorFrame, null);
+							} else {
+								packetDecoder._alphaQueue.push(null);
+							}
+						}
+
+						packetDecoder._alphaDecoderQueueSize--;
 					} catch (error) {
-						this._handleError(error);
+						packetDecoder._handleError(error);
 					}
 				},
 				error: (error) => {
 					error.stack = stack; // Provide a more useful stack trace, the default one sucks
-					this._handleError(error);
+					packetDecoderRef.deref()?._handleError(error);
 				},
 			});
 			this._alphaDecoder.addEventListener('dequeue', () => {
-				this._handleDequeue();
+				packetDecoderRef.deref()?._handleDequeue();
 			});
+			this._gcState.resources.add(this._alphaDecoder);
 			this._alphaDecoder.configure({
 				...this._decoderConfig,
 				// For the same reason as with the color decoder
@@ -2169,12 +2249,16 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 			? parseOpusIdentificationHeader(toUint8Array(config.description)).preSkip / OPUS_SAMPLE_RATE
 			: 0;
 
+		// The callbacks below must only reach this decoder through its ref, so that they don't keep it alive
+		const packetDecoderRef = this._selfRef;
+
 		// Decoders of the previous config are torn down, except for the WebCodecs decoder, which gets reconfigured
 		if (this._customDecoder) {
 			const customDecoder = this._customDecoder;
 			void this._customDecoderCallSerializer
 				.call(() => customDecoder.close())
 				.catch(() => {});
+			this._gcState.customCoder = null;
 			this._customDecoder = null;
 		}
 		this._isPcmDecoder = false;
@@ -2182,6 +2266,7 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 		if ((PCM_AUDIO_CODECS as readonly string[]).includes(codec)) {
 			if (this._decoder) {
 				this._decoder.close();
+				this._gcState.resources.delete(this._decoder);
 				this._decoder = null;
 			}
 
@@ -2243,31 +2328,43 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 			if (MatchingCustomDecoder) {
 				if (this._decoder) {
 					this._decoder.close();
+					this._gcState.resources.delete(this._decoder);
 					this._decoder = null;
 				}
 
 				// @ts-expect-error "Can't create instance of abstract class 🤓"
-				this._customDecoder = new MatchingCustomDecoder() as CustomAudioDecoder;
+				const customDecoder = new MatchingCustomDecoder() as CustomAudioDecoder;
 				// @ts-expect-error It's technically readonly
-				this._customDecoder.codec = codec;
+				customDecoder.codec = codec;
 				// @ts-expect-error It's technically readonly
-				this._customDecoder.config = config;
+				customDecoder.config = config;
 				// @ts-expect-error It's technically readonly
-				this._customDecoder.onSample = (sample) => {
+				customDecoder.onSample = (sample) => {
 					if (!(sample instanceof AudioSample)) {
 						throw new TypeError('The argument passed to onSample must be an AudioSample.');
 					}
 
-					this._handleSample(sample);
+					const packetDecoder = packetDecoderRef.deref();
+					if (!packetDecoder) {
+						sample.close();
+						return;
+					}
+
+					packetDecoder._handleSample(sample);
 				};
 				// @ts-expect-error It's technically readonly
-				this._customDecoder.onError = (error) => {
-					this._handleError(error);
+				customDecoder.onError = (error) => {
+					packetDecoderRef.deref()?._handleError(error);
 				};
 
+				this._customDecoder = customDecoder;
+				this._gcState.customCoder = {
+					coder: customDecoder,
+					serializer: this._customDecoderCallSerializer,
+				};
 				void this._customDecoderCallSerializer
-					.call(() => this._customDecoder!.init())
-					.catch(error => this._handleError(error));
+					.call(() => customDecoder.init())
+					.catch(error => packetDecoderRef.deref()?._handleError(error));
 			} else {
 				if (this._decoder) {
 					this._decoder.reset();
@@ -2276,20 +2373,27 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 
 					this._decoder = new AudioDecoder({
 						output: (data) => {
+							const packetDecoder = packetDecoderRef.deref();
+							if (!packetDecoder) {
+								data.close();
+								return;
+							}
+
 							try {
-								this._handleSample(new AudioSample(data));
+								packetDecoder._handleSample(new AudioSample(data));
 							} catch (error) {
-								this._handleError(error);
+								packetDecoder._handleError(error);
 							}
 						},
 						error: (error) => {
 							error.stack = stack; // Provide a more useful stack trace, the default one sucks
-							this._handleError(error);
+							packetDecoderRef.deref()?._handleError(error);
 						},
 					});
 					this._decoder.addEventListener('dequeue', () => {
-						this._handleDequeue();
+						packetDecoderRef.deref()?._handleDequeue();
 					});
+					this._gcState.resources.add(this._decoder);
 				}
 
 				this._decoder.configure(this._decoderConfig);

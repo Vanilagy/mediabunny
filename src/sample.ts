@@ -32,6 +32,7 @@ import {
 	arrayArgmin,
 	MaybePromise,
 	DeepReadonly,
+	shouldThrowOnLeak,
 } from './misc';
 import { Logging } from './logging';
 
@@ -50,12 +51,11 @@ type FinalizationRegistryValue = {
 let lastVideoGcErrorLog = -Infinity;
 let lastAudioGcErrorLog = -Infinity;
 let finalizationRegistry: FinalizationRegistry<FinalizationRegistryValue> | null = null;
-const THROW_ON_SAMPLE_LEAK = Symbol.for('mediabunny:throwOnSampleLeak'); // Defined in the tests for extra strictness
 
 if (typeof FinalizationRegistry !== 'undefined') {
 	finalizationRegistry = new FinalizationRegistry<FinalizationRegistryValue>((value) => {
 		const now = performance.now();
-		const throwOnLeak = (globalThis as Record<symbol, unknown>)[THROW_ON_SAMPLE_LEAK] === true;
+		const throwOnLeak = shouldThrowOnLeak();
 
 		if (value.type === 'video') {
 			if (typeof VideoFrame !== 'undefined' && value.data instanceof VideoFrame) {
