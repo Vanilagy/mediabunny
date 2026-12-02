@@ -876,9 +876,10 @@ export class InputVideoTrack extends InputTrack {
 	}
 
 	/**
-	 * Returns the [decoder configuration](https://www.w3.org/TR/webcodecs/#video-decoder-config) for decoding the
-	 * track's packets using a [`VideoDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/VideoDecoder). Returns
-	 * null if the track's codec is unknown. The returned object must not be mutated.
+	 * Returns the decoder configuration for decoding the track's packets. It is compatible with both Mediabunny's
+	 * {@link VideoPacketDecoder} and WebCodecs's native
+	 * [`VideoDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/VideoDecoder). Returns null if the track's
+	 * codec is unknown. The returned object must not be mutated.
 	 */
 	async getDecoderConfig() {
 		return this._backing.getDecoderConfig();
@@ -1168,9 +1169,10 @@ export class InputAudioTrack extends InputTrack {
 	}
 
 	/**
-	 * Returns the [decoder configuration](https://www.w3.org/TR/webcodecs/#audio-decoder-config) for decoding the
-	 * track's packets using an [`AudioDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/AudioDecoder). Returns
-	 * null if the track's codec is unknown. The returned object must not be mutated.
+	 * Returns the decoder configuration for decoding the track's packets. It is compatible with both Mediabunny's
+	 * {@link AudioPacketDecoder} and WebCodecs's native
+	 * [`AudioDecoder`](https://developer.mozilla.org/en-US/docs/Web/API/AudioDecoder). Returns null if the track's
+	 * codec is unknown. The returned object must not be mutated.
 	 */
 	async getDecoderConfig() {
 		return this._backing.getDecoderConfig();
