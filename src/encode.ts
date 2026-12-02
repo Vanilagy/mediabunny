@@ -1308,6 +1308,8 @@ export abstract class SampleEncoder<
 	 *
 	 * Returns a promise that resolves once all encoded output has been pulled from the encoder, when `.close()` is
 	 * called, or when an encoder error occurs. This promise can never reject.
+	 *
+	 * Does nothing when `pushable` is already `false`, other than returning the same promise.
 	 */
 	end() {
 		this._gcState.finished = true;
@@ -1324,6 +1326,8 @@ export abstract class SampleEncoder<
 	/**
 	 * Closes this encoder and stops all pending work immediately. Any pending `.pull()` call will reject with a
 	 * {@link CoderClosedError}. Any encoded packets or encoder error will be discarded.
+	 *
+	 * Does nothing when `pullable` is already `false`.
 	 */
 	close() {
 		this._gcState.finished = true;

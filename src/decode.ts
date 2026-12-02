@@ -874,6 +874,8 @@ export abstract class PacketDecoder<
 	 *
 	 * Returns a promise that resolves once all decoded output has been pulled from the decoder, when `.close()` is
 	 * called, or when a decoder error occurs. This promise can never reject.
+	 *
+	 * Does nothing when `pushable` is already `false`, other than returning the same promise.
 	 */
 	end() {
 		this._gcState.finished = true;
@@ -890,6 +892,8 @@ export abstract class PacketDecoder<
 	/**
 	 * Closes this decoder and stops all pending work immediately. Any pending `.pull()` call will reject with a
 	 * {@link CoderClosedError}. Any decoded media data or decoder error will be discarded.
+	 *
+	 * Does nothing when `pullable` is already `false`.
 	 */
 	close() {
 		this._gcState.finished = true;
