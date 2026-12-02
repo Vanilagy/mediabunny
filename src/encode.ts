@@ -1300,8 +1300,9 @@ export abstract class SampleEncoder<
 
 	/**
 	 * Signals the end of the input sample stream, prevents any further input to the encoder and releases encoder
-	 * resources once all pending samples have been encoded. This is different from `.push(null)`, which merely signals
-	 * the end of the current sample input stream and can be followed up with more calls to `.push()`.
+	 * resources once all pending samples have been encoded. Like `.push(null)`, it flushes the encoder internally and
+	 * eventually yields a `null` in the output, which is the last one. But unlike `.push(null)`, which merely signals
+	 * the end of the current sample input stream, it can't be followed up with more calls to `.push()`.
 	 *
 	 * Call `.end()` when you have pushed all input to the encoder and want to gracefully close it once everything has
 	 * been encoded.
