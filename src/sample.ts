@@ -375,6 +375,10 @@ export class VideoSample implements Disposable {
 		data: VideoFrame | CanvasImageSource | AllowSharedBufferSource | VideoSampleResource,
 		init?: VideoSampleInit,
 	) {
+		if (init?.encodeOptions !== undefined) {
+			validateVideoEncoderEncodeOptions(init.encodeOptions, 'init.encodeOptions');
+		}
+
 		if (
 			data instanceof ArrayBuffer
 			|| (typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer)
@@ -1769,9 +1773,7 @@ export class VideoSample implements Disposable {
 
 	/** Sets the encode options used when this sample is passed to an encoder. */
 	setEncodeOptions(newEncodeOptions: VideoEncoderEncodeOptions) {
-		if (!newEncodeOptions || typeof newEncodeOptions !== 'object') {
-			throw new TypeError('newEncodeOptions must be an object.');
-		}
+		validateVideoEncoderEncodeOptions(newEncodeOptions, 'newEncodeOptions');
 
 		// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
 		(this.encodeOptions as DeepReadonly<VideoEncoderEncodeOptions>) = newEncodeOptions;
@@ -1782,6 +1784,47 @@ export class VideoSample implements Disposable {
 		this.close();
 	}
 }
+
+// As defined by the codecs' WebCodecs registrations
+const MAX_QUANTIZERS = [
+	['avc', 51],
+	['hevc', 51],
+	['vp9', 255],
+	['av1', 255],
+] as const;
+
+export const validateVideoEncoderEncodeOptions = (
+	options: DeepReadonly<VideoEncoderEncodeOptions>,
+	subject: string,
+) => {
+	if (!options || typeof options !== 'object') {
+		throw new TypeError(`${subject} must be an object.`);
+	}
+	if (options.keyFrame !== undefined && typeof options.keyFrame !== 'boolean') {
+		throw new TypeError(`${subject}.keyFrame, when provided, must be a boolean.`);
+	}
+
+	for (const [codec, maxQuantizer] of MAX_QUANTIZERS) {
+		const codecOptions = options[codec];
+		if (codecOptions === undefined) {
+			continue;
+		}
+		if (!codecOptions || typeof codecOptions !== 'object') {
+			throw new TypeError(`${subject}.${codec}, when provided, must be an object.`);
+		}
+
+		const quantizer = codecOptions.quantizer;
+		if (
+			quantizer !== undefined
+			&& quantizer !== null
+			&& (!Number.isInteger(quantizer) || quantizer < 0 || quantizer > maxQuantizer)
+		) {
+			throw new TypeError(
+				`${subject}.${codec}.quantizer, when provided, must be an integer between 0 and ${maxQuantizer}.`,
+			);
+		}
+	}
+};
 
 /**
  * Options for transforming a {@link VideoSample}. The order of operations are:

@@ -1147,16 +1147,16 @@ export const QUALITY_VERY_HIGH = /* #__PURE__ */ new Quality('very-high');
 
 type AnyDecoderConfig = DeepReadonly<ExtendedVideoDecoderConfig | ExtendedAudioDecoderConfig>;
 
-type PendingSample<MediaSample extends VideoSample | AudioSample> = {
-	sample: MediaSample;
-	encodeOptions: VideoEncoderEncodeOptions | undefined;
-};
-
 const encoderGcRegistry = createCoderGcRegistry(
 	'An encoder was garbage collected without first being closed. For proper resource management, make sure to'
 	+ ' call close() on all your encoders as soon as you\'re done using them.',
 );
 
+/**
+ * Abstract base class for sample encoders. You push media samples in, and pull encoded packets out the other end.
+ * @group Encoding
+ * @public
+ */
 export abstract class SampleEncoder<
 	MediaSample extends VideoSample | AudioSample,
 > {
@@ -1173,7 +1173,7 @@ export abstract class SampleEncoder<
 	/** @internal */
 	_generatorDrained: ReturnType<typeof promiseWithResolvers<void>> | null = null;
 	/** @internal */
-	_pendingInputs: (PendingSample<MediaSample> | null)[] = [];
+	_pendingInputs: (MediaSample | null)[] = [];
 	/** @internal */
 	_processing = false;
 	/** @internal */
@@ -1195,11 +1195,7 @@ export abstract class SampleEncoder<
 	/** @internal */
 	_released = false;
 	/** @internal */
-	_releasePromise: Promise<void> = Promise.resolve();
-	/** @internal */
 	_finishedResolver = promiseWithResolvers();
-	/** @internal */
-	_endPromise: Promise<void> | null = null;
 	/** @internal */
 	abstract _highWaterMark: number;
 
@@ -1218,16 +1214,60 @@ export abstract class SampleEncoder<
 		encoderGcRegistry?.register(this, this._gcState);
 	}
 
+	/**
+	 * Whether samples can be pushed into the encoder. Starts out as `true`, and turns `false` after a call to `.end()`,
+	 * `.close()`, or after an encoder error has occurred. The error itself will eventually be yielded by `.pull()`,
+	 * assuming `.close()` isn't called first.
+	 *
+	 * It is considered a usage error to call `.push()` when `pushable` is `false`.
+	 *
+	 * This field is *not* a backpressure signal - once `false`, it will be `false` forever. For backpressure, use the
+	 * promise returned by `.push()`.
+	 */
 	get pushable() {
 		return this._pushable;
 	}
 
+	/**
+	 * Whether `.pull()` can be called. Starts out as `true` and turns `false` once the final `null` after a call to
+	 * `.end()` has been pulled, `.close()` has been called, or an encoder error has been surfaced.
+	 *
+	 * It is considered a usage error to call `.pull()` when `pullable` is `false`.
+	 *
+	 * This field is *not* a signal of "is data available right now" - once `false`, it will be `false` forever. This
+	 * question is instead answered by whether `.pull()` returns a promise or not.
+	 */
 	get pullable() {
 		return this._pullable;
 	}
 
+	/**
+	 * Pushes a sample to be encoded into the encoder. The encoded packets can be retrieved via `.pull()`. The pushed
+	 * sample can be closed right after pushing it.
+	 *
+	 * When a promise is returned, it acts as a backpressure signal: you await its resolution before pushing in
+	 * more samples. This promise can never reject.
+	 *
+	 * Pushing `null` signals the end of a sample stream, flushes the encoder internally, and eventually yields a `null`
+	 * in the output as well. You may continue pushing samples after that.
+	 *
+	 * Within a sample stream, audio samples must keep the same sample rate and channel count, and video samples that
+	 * change in size are handled according to the encoding config's `sizeChangeBehavior`. A new sample stream may use
+	 * different parameters, and starts with a key packet.
+	 */
 	abstract push(sample: MediaSample | null): Promise<void> | null;
 
+	/**
+	 * Pulls the next encoded packet, encoded from the samples passed to `.push()`. Returns the next result instantly if
+	 * available. Otherwise, it returns a promise that resolves once an encoded packet becomes available. Every packet
+	 * carries the decoder config needed to decode it.
+	 *
+	 * Returns or resolves to `null` to signal the end of an output stream, caused either by a call to `.end()` or
+	 * `.push(null)`.
+	 *
+	 * Any encoder errors will also be surfaced by this method, but only once all packets encoded up until that point
+	 * have been yielded. So if the encoder closes due to an error, pull it empty to learn about the error.
+	 */
 	pull(): MaybePromise<EncodedPacket | null> {
 		if (!this._pullable) {
 			throw new Error('Cannot pull past the end of the encoder.');
@@ -1258,6 +1298,17 @@ export abstract class SampleEncoder<
 		return resolver.promise;
 	}
 
+	/**
+	 * Signals the end of the input sample stream, prevents any further input to the encoder and releases encoder
+	 * resources once all pending samples have been encoded. This is different from `.push(null)`, which merely signals
+	 * the end of the current sample input stream and can be followed up with more calls to `.push()`.
+	 *
+	 * Call `.end()` when you have pushed all input to the encoder and want to gracefully close it once everything has
+	 * been encoded.
+	 *
+	 * Returns a promise that resolves once all encoded output has been pulled from the encoder, when `.close()` is
+	 * called, or when an encoder error occurs. This promise can never reject.
+	 */
 	end() {
 		this._gcState.finished = true;
 
@@ -1267,9 +1318,13 @@ export abstract class SampleEncoder<
 			void this._processInputs();
 		}
 
-		return this._endPromise ??= this._finishedResolver.promise.then(() => this._releasePromise);
+		return this._finishedResolver.promise;
 	}
 
+	/**
+	 * Closes this encoder and stops all pending work immediately. Any pending `.pull()` call will reject with a
+	 * {@link CoderClosedError}. Any encoded packets or encoder error will be discarded.
+	 */
 	close() {
 		this._gcState.finished = true;
 
@@ -1289,6 +1344,7 @@ export abstract class SampleEncoder<
 		this._abort();
 	}
 
+	/** Calls `.close()`. */
 	[Symbol.dispose]() {
 		this.close();
 	}
@@ -1300,16 +1356,16 @@ export abstract class SampleEncoder<
 	/** @internal */
 	abstract _resetSampleValidation(): void;
 	/** @internal */
-	abstract _encodeSample(sample: MediaSample, encodeOptions: VideoEncoderEncodeOptions | undefined): Promise<void>;
+	abstract _encodeSample(sample: MediaSample): Promise<void>;
 	/** @internal */
 	abstract _flush(): Promise<void>;
 	/** @internal */
 	abstract _getEncoderQueueSize(): number;
 	/** @internal */
-	abstract _releaseEncoder(): Promise<void>;
+	abstract _releaseEncoder(): void;
 
 	/** @internal */
-	_push(sample: MediaSample | null, encodeOptions: VideoEncoderEncodeOptions | undefined) {
+	_push(sample: MediaSample | null) {
 		if (!this._pushable) {
 			throw new Error('Cannot push after the encoder has been ended or closed.');
 		}
@@ -1323,7 +1379,7 @@ export abstract class SampleEncoder<
 
 			// Clone the sample to isolate it from whatever the outside does to it next. WebCodecs does the same
 			const clone = sample.clone() as MediaSample;
-			this._pendingInputs.push({ sample: clone, encodeOptions });
+			this._pendingInputs.push(clone);
 			this._gcState.resources.add(clone);
 		} else {
 			this._resetSampleValidation();
@@ -1357,11 +1413,11 @@ export abstract class SampleEncoder<
 					this._dirty = true;
 					this._sampleInFlight = true;
 					try {
-						await this._encodeSample(input.sample, input.encodeOptions);
+						await this._encodeSample(input);
 					} finally {
 						this._sampleInFlight = false;
-						input.sample.close();
-						this._gcState.resources.delete(input.sample);
+						input.close();
+						this._gcState.resources.delete(input);
 					}
 				} else {
 					// The flush queued by end() is always the last input
@@ -1539,7 +1595,7 @@ export abstract class SampleEncoder<
 		this._pushable = false;
 
 		for (const input of this._pendingInputs) {
-			input?.sample.close();
+			input?.close();
 		}
 		this._pendingInputs.length = 0;
 
@@ -1554,7 +1610,7 @@ export abstract class SampleEncoder<
 		}
 
 		this._released = true;
-		this._releasePromise = this._releaseEncoder();
+		this._releaseEncoder();
 		this._gcState.resources.clear();
 		this._gcState.customCoder = null;
 
@@ -1581,6 +1637,11 @@ export abstract class SampleEncoder<
 	}
 }
 
+/**
+ * Generic options for {@link SampleEncoder}.
+ * @group Encoding
+ * @public
+ */
 export type SampleEncoderOptions = {
 	/**
 	 * The queue size at which `push()` starts applying backpressure. The queue holds both the samples waiting to be
@@ -1589,8 +1650,19 @@ export type SampleEncoderOptions = {
 	highWaterMark?: number;
 };
 
+/**
+ * Specific options for {@link VideoSampleEncoder}.
+ * @group Encoding
+ * @public
+ */
 export type VideoSampleEncoderOptions = VideoEncodingConfig & SampleEncoderOptions;
 
+/**
+ * A low-level video sample encoder with a simple push/pull API. Video frames ({@link VideoSample} instances) are pushed
+ * in, and encoded video packets ({@link EncodedPacket} instances) are pulled out.
+ * @group Encoding
+ * @public
+ */
 export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 	/** @internal */
 	_config: VideoEncodingConfig;
@@ -1681,15 +1753,12 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 		this._gcState.queues.push(this._alphaFrameQueue);
 	}
 
-	push(sample: VideoSample | null, encodeOptions?: VideoEncoderEncodeOptions) {
+	push(sample: VideoSample | null) {
 		if (sample !== null && !(sample instanceof VideoSample)) {
 			throw new TypeError('sample must be a VideoSample or null.');
 		}
-		if (encodeOptions !== undefined && (!encodeOptions || typeof encodeOptions !== 'object')) {
-			throw new TypeError('encodeOptions, when provided, must be an object.');
-		}
 
-		return this._push(sample, encodeOptions);
+		return this._push(sample);
 	}
 
 	/** @internal */
@@ -1722,7 +1791,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 	}
 
 	/** @internal */
-	async _encodeSample(videoSample: VideoSample, encodeOptions: VideoEncoderEncodeOptions | undefined) {
+	async _encodeSample(videoSample: VideoSample) {
 		const config = this._config;
 		const sizeChangeBehavior = config.sizeChangeBehavior ?? 'deny';
 
@@ -1805,7 +1874,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 					}
 
 					// Pad the gap by repeating the previous frame
-					await this._padFrameRate(alignedTimestamp, encodeOptions);
+					await this._padFrameRate(alignedTimestamp);
 
 					if (this._released) {
 						return;
@@ -1820,7 +1889,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 				this._frameRateLastEndTimestamp = originalEndTimestamp;
 			}
 
-			await this._processAndEncode(sample, encodeOptions);
+			await this._processAndEncode(sample);
 		} finally {
 			transformed?.close();
 		}
@@ -1832,7 +1901,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 			// Fill the remaining frames up to the last sample's original end timestamp
 			const frameRate = this._config.transform!.frameRate!;
 			const alignedEnd = floorToDivisor(this._frameRateLastEndTimestamp, frameRate);
-			await this._padFrameRate(alignedEnd, undefined);
+			await this._padFrameRate(alignedEnd);
 
 			if (this._released) {
 				return;
@@ -1869,7 +1938,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 	}
 
 	/** @internal */
-	async _padFrameRate(until: number, encodeOptions: VideoEncoderEncodeOptions | undefined) {
+	async _padFrameRate(until: number) {
 		const frameRate = this._config.transform!.frameRate!;
 		assert(this._frameRateLastSample);
 
@@ -1877,9 +1946,15 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 
 		for (let i = 1; i < frameDifference; i++) {
 			using sample = this._frameRateLastSample.clone();
+
 			sample.setTimestamp(this._frameRateLastTimestamp + i / frameRate);
 			sample.setDuration(1 / frameRate);
-			await this._processAndEncode(sample, encodeOptions);
+			sample.setEncodeOptions({
+				...sample.encodeOptions,
+				keyFrame: undefined, // A forced key frame applies to the original frame only, not to its repetitions
+			});
+
+			await this._processAndEncode(sample);
 
 			if (this._released) {
 				return;
@@ -1888,7 +1963,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 	}
 
 	/** @internal */
-	async _processAndEncode(videoSample: VideoSample, encodeOptions: VideoEncoderEncodeOptions | undefined) {
+	async _processAndEncode(videoSample: VideoSample) {
 		const config = this._config;
 		let samplesToEncode: VideoSample[];
 
@@ -1914,13 +1989,14 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 					if (x instanceof VideoSample) {
 						mappedSamples.push(x);
 					} else if (typeof VideoFrame !== 'undefined' && x instanceof VideoFrame) {
-						mappedSamples.push(new VideoSample(x));
+						mappedSamples.push(new VideoSample(x, { encodeOptions: videoSample.encodeOptions }));
 					} else {
 						// Calling the VideoSample constructor here will automatically handle input validation for us
 						// (it throws for any non-legal argument).
 						mappedSamples.push(new VideoSample(x as CanvasImageSource, {
 							timestamp: videoSample.timestamp,
 							duration: videoSample.duration,
+							encodeOptions: videoSample.encodeOptions,
 						}));
 					}
 				}
@@ -1967,7 +2043,7 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 							|| size.squarePixelHeight !== sampleToEncode.squarePixelHeight
 						)
 					) {
-						void this._closeEncoders();
+						this._closeEncoders();
 					}
 				}
 
@@ -1995,7 +2071,6 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 				const mergedEncodeOptions = {
 					...this._defaultEncodeOptions,
 					...sampleToEncode.encodeOptions,
-					...encodeOptions,
 				};
 
 				const finalEncodeOptions = {
@@ -2582,20 +2657,16 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 
 	/** @internal */
 	_releaseEncoder() {
-		const closePromise = this._closeEncoders();
+		this._closeEncoders();
 		this._splitter?.close();
 		this._setFrameRateLastSample(null);
-
-		return closePromise;
 	}
 
 	/** @internal */
 	_closeEncoders() {
-		let closePromise = Promise.resolve();
-
 		if (this._customEncoder) {
 			const customEncoder = this._customEncoder;
-			closePromise = this._customEncoderCallSerializer
+			void this._customEncoderCallSerializer
 				.call(() => customEncoder.close())
 				.catch(() => {});
 			this._gcState.customCoder = null;
@@ -2622,8 +2693,6 @@ export class VideoSampleEncoder extends SampleEncoder<VideoSample> {
 		this._encoderSize = null;
 		this._encoderConfig = null;
 		this._encodersReclaimed = false;
-
-		return closePromise;
 	}
 
 	/** @internal */
@@ -2936,8 +3005,19 @@ export const colorAlphaSplitterWorkerCode = () => {
 
 export const PCM_ENCODER_PACKET_SIZE = 2048; // In frames
 
+/**
+ * Specific options for {@link AudioSampleEncoder}.
+ * @group Encoding
+ * @public
+ */
 export type AudioSampleEncoderOptions = AudioEncodingConfig & SampleEncoderOptions;
 
+/**
+ * A low-level audio sample encoder with a simple push/pull API. Audio samples ({@link AudioSample} instances) are
+ * pushed in, and encoded audio packets ({@link EncodedPacket} instances) are pulled out.
+ * @group Encoding
+ * @public
+ */
 export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 	/** @internal */
 	_config: AudioEncodingConfig;
@@ -3015,7 +3095,7 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 			throw new TypeError('sample must be an AudioSample or null.');
 		}
 
-		return this._push(sample, undefined);
+		return this._push(sample);
 	}
 
 	/** @internal */
@@ -3184,7 +3264,7 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 					|| params.sampleRate !== audioSample.sampleRate
 				)
 			) {
-				void this._closeEncoders();
+				this._closeEncoders();
 			}
 		}
 
@@ -3669,16 +3749,14 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 	/** @internal */
 	_releaseEncoder() {
 		this._resampler = null;
-		return this._closeEncoders();
+		this._closeEncoders();
 	}
 
 	/** @internal */
 	_closeEncoders() {
-		let closePromise = Promise.resolve();
-
 		if (this._customEncoder) {
 			const customEncoder = this._customEncoder;
-			closePromise = this._customEncoderCallSerializer
+			void this._customEncoderCallSerializer
 				.call(() => customEncoder.close())
 				.catch(() => {});
 			this._gcState.customCoder = null;
@@ -3694,8 +3772,6 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 
 		this._isPcmEncoder = false;
 		this._encoderParams = null;
-
-		return closePromise;
 	}
 }
 

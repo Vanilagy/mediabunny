@@ -340,7 +340,7 @@ const abandonEncoderWithWaitingSamples = async (type: 'video' | 'audio') => {
 	return {
 		collected: observeCollection(encoder),
 		codec,
-		waitingSamples: encoder._pendingInputs.map(x => x!.sample),
+		waitingSamples: encoder._pendingInputs.map(x => x!),
 	};
 };
 

@@ -62,6 +62,84 @@ test('VideoSampleSource, .close() should be idempotent after finalize()', async 
 	videoSource.close(); // This previously threw
 });
 
+test('VideoSampleSource, encode options', async () => {
+	const output = new Output({
+		format: new WebMOutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new VideoSampleSource({
+		codec: 'vp8',
+		quality: new Quality('medium'),
+		keyFrameInterval: 100,
+	});
+
+	output.addVideoTrack(videoSource);
+	await output.start();
+
+	for (let i = 0; i < 3; i++) {
+		using sample = new VideoSample(makeCanvas(100, 100), {
+			timestamp: i / 30,
+			duration: 1 / 30,
+			encodeOptions: { keyFrame: false },
+		});
+		await videoSource.add(sample, i === 2 ? { keyFrame: true } : undefined);
+		expect(sample.encodeOptions).toEqual({ keyFrame: false });
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	const types: string[] = [];
+	for await (const packet of new EncodedPacketSink(track).packets()) {
+		types.push(packet.type);
+	}
+	expect(types).toEqual(['key', 'delta', 'key']);
+});
+
+test('VideoSampleSource, closing samples right after add()', async () => {
+	const output = new Output({
+		format: new WebMOutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new VideoSampleSource({
+		codec: 'vp8',
+		quality: new Quality('medium'),
+		keyFrameInterval: 100,
+	});
+
+	output.addVideoTrack(videoSource);
+	await output.start();
+
+	const promises: Promise<void>[] = [];
+	for (let i = 0; i < 4; i++) {
+		const sample = new VideoSample(makeCanvas(100, 100), { timestamp: i / 30, duration: 1 / 30 });
+		promises.push(videoSource.add(sample, i === 2 ? { keyFrame: true } : undefined));
+		sample.close();
+	}
+	await Promise.all(promises);
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	const types: string[] = [];
+	for await (const packet of new EncodedPacketSink(track).packets()) {
+		types.push(packet.type);
+	}
+	expect(types).toEqual(['key', 'delta', 'key', 'delta']);
+});
+
 test('VideoSampleSource, changing input dimensions throws with deny (default)', async () => {
 	const output = new Output({
 		format: new Mp4OutputFormat(),

@@ -118,6 +118,17 @@ import { AudioSample, VideoSample, VideoSamplePixelFormat } from './sample';
 
 polyfillSymbolDispose();
 
+/**
+ * Describes a video decoder configuration for decoding packets.
+ *
+ * The type is an extended version of WebCodecs's
+ * [`VideoDecoderConfig`](https://www.w3.org/TR/webcodecs/#video-decoder-config), which makes it compatible with both
+ * Mediabunny's built-in {@link VideoPacketDecoder} and WebCodecs's native
+ * [`VideoDecoder`](https://www.w3.org/TR/webcodecs/#videodecoder-interface).
+ *
+ * @group Decoding
+ * @public
+ */
 export type ExtendedVideoDecoderConfig = {
 	/** The type of this decoder configuration. */
 	type: 'video';
@@ -163,6 +174,17 @@ export type ExtendedVideoDecoderConfig = {
 	flip?: boolean;
 };
 
+/**
+ * Describes an audio decoder configuration for decoding packets.
+ *
+ * The type is an extended version of WebCodecs's
+ * [`AudioDecoderConfig`](https://www.w3.org/TR/webcodecs/#audio-decoder-config), which makes it compatible with both
+ * Mediabunny's built-in {@link AudioPacketDecoder} and WebCodecs's native
+ * [`AudioDecoder`](https://www.w3.org/TR/webcodecs/#audiodecoder-interface).
+ *
+ * @group Decoding
+ * @public
+ */
 export type ExtendedAudioDecoderConfig = {
 	/** The type of this decoder configuration. */
 	type: 'audio';
@@ -182,6 +204,11 @@ export type ExtendedAudioDecoderConfig = {
 	numberOfChannels: number;
 };
 
+/**
+ * Generic options for {@link PacketDecoder}.
+ * @group Decoding
+ * @public
+ */
 export type PacketDecoderOptions = {
 	/**
 	 * The queue size at which `push()` starts applying backpressure. The queue holds both the packets waiting to be
@@ -190,6 +217,11 @@ export type PacketDecoderOptions = {
 	highWaterMark?: number;
 };
 
+/**
+ * Specific options for {@link VideoPacketDecoder}.
+ * @group Decoding
+ * @public
+ */
 export type VideoPacketDecoderOptions = PacketDecoderOptions & {
 	/**
 	 * A hint that configures the hardware acceleration method of the decoder. This is best left on `'no-preference'`,
@@ -203,6 +235,11 @@ export type VideoPacketDecoderOptions = PacketDecoderOptions & {
 	optimizeForLatency?: boolean;
 };
 
+/**
+ * Specific options for {@link AudioPacketDecoder}.
+ * @group Decoding
+ * @public
+ */
 export type AudioPacketDecoderOptions = PacketDecoderOptions;
 
 export const validateExtendedVideoDecoderConfig = (
@@ -599,6 +636,11 @@ export const DEFAULT_HIGH_WATER_MARK = 4;
 
 type AnyDecoderConfig = DeepReadonly<ExtendedVideoDecoderConfig | ExtendedAudioDecoderConfig>;
 
+/**
+ * Used to reject pending `.pull()` calls when `.close()` is called.
+ * @group Decoding
+ * @public
+ */
 export class CoderClosedError extends Error {
 	constructor(message = 'The coder was closed during a pending pull.') {
 		super(message);
@@ -611,6 +653,11 @@ const decoderGcRegistry = createCoderGcRegistry(
 	+ ' close() on all your decoders as soon as you\'re done using them.',
 );
 
+/**
+ * Abstract base class for packet decoders. You push encoded packets in, and pull decoded media data out the other end.
+ * @group Decoding
+ * @public
+ */
 export abstract class PacketDecoder<
 	MediaSample extends VideoSample | AudioSample,
 > {
@@ -662,10 +709,29 @@ export abstract class PacketDecoder<
 		decoderGcRegistry?.register(this, this._gcState);
 	}
 
+	/**
+	 * Whether packets can be pushed into the decoder. Starts out as `true`, and turns `false` after a call to `.end()`,
+	 * `.close()`, or after a decoder error has occurred. The error itself will eventually be yielded by `.pull()`,
+	 * assuming `.close()` isn't called first.
+	 *
+	 * It is considered a usage error to call `.push()` when `pushable` is `false`.
+	 *
+	 * This field is *not* a backpressure signal - once `false`, it will be `false` forever. For backpressure, use the
+	 * promise returned by `.push()`.
+	 */
 	get pushable() {
 		return this._pushable;
 	}
 
+	/**
+	 * Whether `.pull()` can be called. Starts out as `true` and turns `false` once the final `null` after a call to
+	 * `.end()` has been pulled, `.close()` has been called, or a decoder error has been surfaced.
+	 *
+	 * It is considered a usage error to call `.pull()` when `pullable` is `false`.
+	 *
+	 * This field is *not* a signal of "is data available right now" - once `false`, it will be `false` forever. This
+	 * question is instead answered by whether `.pull()` returns a promise or not.
+	 */
 	get pullable() {
 		return this._pullable;
 	}
@@ -675,6 +741,18 @@ export abstract class PacketDecoder<
 	/** @internal */
 	abstract _highWaterMark: number;
 
+	/**
+	 * Pushes a packet to be decoded into the decoder. The decoded media data can be retrieved via `.pull()`.
+	 *
+	 * When a promise is returned, it acts as a backpressure signal: you await its resolution before pushing in
+	 * more packets. This promise can never reject.
+	 *
+	 * Pushing `null` signals the end of a packet stream, flushes the decoder internally, and eventually yields a `null`
+	 * in the output as well. You may continue pushing packets after that.
+	 *
+	 * The first packet of a new packet stream must be a key packet and contain a decoder config. You may push packets
+	 * with changing decoder configs, as long as every packet that changes the decoder config is a key packet.
+	 */
 	push(packet: EncodedPacket | null) {
 		if (packet !== null && !(packet instanceof EncodedPacket)) {
 			throw new TypeError('packet must be an EncodedPacket or null.');
@@ -746,6 +824,16 @@ export abstract class PacketDecoder<
 		return this._backpressure.promise;
 	}
 
+	/**
+	 * Pulls the next decoded media data, decoded from the packets passed to `.push()`. Returns the next result
+	 * instantly if available. Otherwise, it returns a promise that resolves once decoded media data becomes available.
+	 *
+	 * Returns or resolves to `null` to signal the end of an output stream, caused either by a call to `.end()` or
+	 * `.push(null)`.
+	 *
+	 * Any decoder errors will also be surfaced by this method, but only once all samples decoded up until that point
+	 * have been yielded. So if the decoder closes due to an error, pull it empty to learn about the error.
+	 */
 	pull(): MaybePromise<MediaSample | null> {
 		if (!this._pullable) {
 			throw new Error('Cannot pull past the end of the decoder.');
@@ -776,6 +864,17 @@ export abstract class PacketDecoder<
 		return resolver.promise;
 	}
 
+	/**
+	 * Signals the end of the input packet stream, prevents any further input to the decoder and releases decoder
+	 * resources once all pending packets have been decoded. This is different from `.push(null)`, which merely signals
+	 * the end of the current packet input stream and can be followed up with more calls to `.push()`.
+	 *
+	 * Call `.end()` when you have pushed all input to the decoder and want to gracefully close it once everything has
+	 * been decoded.
+	 *
+	 * Returns a promise that resolves once all decoded output has been pulled from the decoder, when `.close()` is
+	 * called, or when a decoder error occurs. This promise can never reject.
+	 */
 	end() {
 		this._gcState.finished = true;
 
@@ -788,6 +887,10 @@ export abstract class PacketDecoder<
 		return this._finishedResolver.promise;
 	}
 
+	/**
+	 * Closes this decoder and stops all pending work immediately. Any pending `.pull()` call will reject with a
+	 * {@link CoderClosedError}. Any decoded media data or decoder error will be discarded.
+	 */
 	close() {
 		this._gcState.finished = true;
 
@@ -810,6 +913,7 @@ export abstract class PacketDecoder<
 		this._abort();
 	}
 
+	/** Calls `.close()`. */
 	[Symbol.dispose]() {
 		this.close();
 	}
@@ -1033,6 +1137,12 @@ export abstract class PacketDecoder<
 	}
 }
 
+/**
+ * A low-level video packet decoder with a simple push/pull API. Encoded video packets ({@link EncodedPacket} instances)
+ * are pushed in, and decoded video frames ({@link VideoSample} instances) are pulled out.
+ * @group Decoding
+ * @public
+ */
 export class VideoPacketDecoder extends PacketDecoder<VideoSample> {
 	/** @internal */
 	_type = 'video' as const;
@@ -2162,6 +2272,12 @@ export const colorAlphaMergerWorkerCode = () => {
 	};
 };
 
+/**
+ * A low-level audio packet decoder with a simple push/pull API. Encoded audio packets ({@link EncodedPacket} instances)
+ * are pushed in, and decoded audio samples ({@link AudioSample} instances) are pulled out.
+ * @group Decoding
+ * @public
+ */
 export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 	/** @internal */
 	_type = 'audio' as const;

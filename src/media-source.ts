@@ -29,7 +29,7 @@ import {
 } from './misc';
 import { SubtitleParser } from './subtitles';
 import { EncodedPacket } from './packet';
-import { AudioSample, VideoSample } from './sample';
+import { AudioSample, validateVideoEncoderEncodeOptions, VideoSample } from './sample';
 import {
 	AudioEncodingConfig,
 	AudioSampleEncoder,
@@ -329,10 +329,22 @@ export class VideoSampleSource extends VideoSource {
 		if (!(videoSample instanceof VideoSample)) {
 			throw new TypeError('videoSample must be a VideoSample.');
 		}
+		if (encodeOptions !== undefined) {
+			validateVideoEncoderEncodeOptions(encodeOptions, 'encodeOptions');
+		}
 
 		this._ensureValidAdd();
 
-		return this._pump.add(encoder => encoder.push(videoSample, encodeOptions));
+		if (!encodeOptions) {
+			return this._pump.add(encoder => encoder.push(videoSample));
+		}
+
+		return this._pump.add((encoder) => {
+			using sample = videoSample.clone();
+			sample.setEncodeOptions({ ...videoSample.encodeOptions, ...encodeOptions });
+
+			return encoder.push(sample);
+		});
 	}
 
 	/** @internal */
@@ -387,11 +399,18 @@ export class CanvasSource extends VideoSource {
 		if (!Number.isFinite(duration) || duration < 0) {
 			throw new TypeError('duration must be a non-negative number.');
 		}
+		if (encodeOptions !== undefined) {
+			validateVideoEncoderEncodeOptions(encodeOptions, 'encodeOptions');
+		}
 
 		this._ensureValidAdd();
 
-		const sample = new VideoSample(this._canvas, { timestamp, duration });
-		const promise = this._pump.add(encoder => encoder.push(sample, encodeOptions));
+		const sample = new VideoSample(this._canvas, {
+			timestamp,
+			duration,
+			encodeOptions,
+		});
+		const promise = this._pump.add(encoder => encoder.push(sample));
 		sample.close();
 
 		return promise;

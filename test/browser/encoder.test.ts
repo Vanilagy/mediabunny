@@ -332,13 +332,6 @@ const testInvalidPushArguments = (type: EncoderType) => {
 	closedSample.close();
 	expect(() => encoder.push(closedSample)).toThrow('Cannot encode a closed sample.');
 
-	if (type === VIDEO) {
-		using sample = type.createSample(0);
-		expect(() => encoder.push(sample, null as unknown as VideoEncoderEncodeOptions)).toThrow(
-			'encodeOptions, when provided, must be an object.',
-		);
-	}
-
 	expect(encoder.pushable).toBe(true);
 	encoder.close();
 
@@ -442,7 +435,7 @@ const testCloseWithWaitingSamples = async (type: EncoderType) => {
 	}
 	await tick();
 
-	const waiting = encoder._pendingInputs.map(x => x!.sample);
+	const waiting = encoder._pendingInputs.map(x => x!);
 	expect(waiting.length).toBe(2);
 	encoder.close();
 	expect(waiting.every(x => x._closed)).toBe(true);
@@ -1276,8 +1269,7 @@ const testCustomEncoderClose = async (type: EncoderType) => {
 	expect(encoder.pullable).toBe(false);
 
 	pendingEncodes.shift()!();
-	await encoder._releasePromise;
-	expect(customCalls).toEqual(['init', 'encode', 'close']);
+	await vi.waitFor(() => expect(customCalls).toEqual(['init', 'encode', 'close']));
 	expect(encoder._results.length).toBe(0);
 };
 
@@ -1536,13 +1528,15 @@ test('Video key frames', async () => {
 	for (let i = 0; i < 4; i++) {
 		void pushSample(encoder, VIDEO, i);
 	}
-	using sample = VIDEO.createSample(4);
-	void encoder.push(sample, { keyFrame: false });
+	using sample = createVideoSample(4, 2);
+	sample.setEncodeOptions({ keyFrame: false });
+	void encoder.push(sample);
 
 	void encoder.push(null);
 	void pushSample(encoder, VIDEO, 5);
-	using keySample = VIDEO.createSample(6);
-	void encoder.push(keySample, { keyFrame: true });
+	using keySample = createVideoSample(6, 2);
+	keySample.setEncodeOptions({ keyFrame: true });
+	void encoder.push(keySample);
 	void encoder.end();
 
 	await pullUntilNull(encoder);
@@ -1551,7 +1545,10 @@ test('Video key frames', async () => {
 });
 
 test('Video frame rate normalization', async () => {
-	const { encoder, mock } = createMockedEncoder(VIDEO, {}, { transform: { frameRate: 10 } });
+	const { encoder, mock } = createMockedEncoder(VIDEO, {}, {
+		transform: { frameRate: 10 },
+		keyFrameInterval: 100,
+	});
 
 	using first = new VideoSample(new Uint8Array(16), {
 		format: 'RGBA',
@@ -1566,6 +1563,7 @@ test('Video frame rate normalization', async () => {
 		codedHeight: 2,
 		timestamp: 0.2,
 		duration: 0.3,
+		encodeOptions: { keyFrame: true },
 	});
 	void encoder.push(first);
 	void encoder.push(second);
@@ -1573,7 +1571,7 @@ test('Video frame rate normalization', async () => {
 
 	const packets = await pullUntilNull(encoder);
 	expectTimestamps(packets, [0, 0.1, 0.2, 0.3, 0.4]);
-	expect(mock.inputs.length).toBe(5);
+	expect(mock.inputs.map(x => x.keyFrame)).toEqual([true, false, true, false, false]);
 
 	expect(second.timestamp).toBe(0.2);
 	expect(second.duration).toBe(0.3);
