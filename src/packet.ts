@@ -390,3 +390,41 @@ export class EncodedPacket {
 		});
 	}
 }
+
+export class PacketOrderValidator {
+	maxTimestamp: number | null = null;
+	maxTimestampBeforeLastKeyPacket: number | null = null;
+
+	check(timestamp: number, type: PacketType) {
+		if (this.maxTimestamp === null) {
+			return type === 'key';
+		}
+
+		const maxTimestampOfPreviousGop = this.getMaxTimestampOfPreviousGop(type);
+		return maxTimestampOfPreviousGop === null || timestamp >= maxTimestampOfPreviousGop;
+	}
+
+	digest(timestamp: number, type: PacketType) {
+		if (!this.check(timestamp, type)) {
+			return false;
+		}
+
+		if (type === 'key') {
+			this.maxTimestampBeforeLastKeyPacket = this.maxTimestamp;
+		}
+		this.maxTimestamp = Math.max(this.maxTimestamp ?? -Infinity, timestamp);
+
+		return true;
+	}
+
+	getOrderErrorMessage(timestamp: number, type: PacketType) {
+		return `Timestamps cannot be smaller than the largest timestamp of the previous GOP (a GOP begins with a`
+			+ ` key packet and ends right before the next key packet). Got ${timestamp}s, but largest timestamp is`
+			+ ` ${this.getMaxTimestampOfPreviousGop(type)}s.`;
+	}
+
+	getMaxTimestampOfPreviousGop(type: PacketType) {
+		// A key packet starts a new GOP, making the current one the previous one
+		return type === 'key' ? this.maxTimestamp : this.maxTimestampBeforeLastKeyPacket;
+	}
+}

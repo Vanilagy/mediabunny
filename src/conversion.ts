@@ -53,7 +53,7 @@ import {
 	Rotation,
 } from './misc';
 import { Output, OutputTrackGroup } from './output';
-import { EncodedPacket } from './packet';
+import { EncodedPacket, PacketOrderValidator } from './packet';
 import {
 	AudioSample,
 	clampCropRectangle,
@@ -64,7 +64,6 @@ import {
 	VideoSampleResource,
 } from './sample';
 import { MetadataTags, validateMetadataTags } from './metadata';
-import { PacketOrderValidator } from './muxer';
 
 /**
  * The options for media file conversion.

@@ -9,7 +9,7 @@
 import { AudioCodec, inferCodecFromCodecString, VideoCodec } from './codec';
 import { AsyncMutex } from './misc';
 import { Output, OutputAudioTrack, OutputSubtitleTrack, OutputTrack, OutputVideoTrack } from './output';
-import { EncodedPacket, PacketType } from './packet';
+import { EncodedPacket, PacketOrderValidator } from './packet';
 import { SubtitleCue } from './subtitles';
 
 export abstract class Muxer {
@@ -48,42 +48,7 @@ export abstract class Muxer {
 			throw new Error('First packet must be a key packet.');
 		}
 
-		const largestTimestamp = type === 'key'
-			? validator.maxTimestamp
-			: validator.maxTimestampBeforeLastKeyPacket;
-		throw new Error(
-			`Timestamps cannot be smaller than the largest timestamp of the previous GOP (a GOP begins with a`
-			+ ` key packet and ends right before the next key packet). Got ${timestampInSeconds}s, but largest`
-			+ ` timestamp is ${largestTimestamp}s.`,
-		);
-	}
-}
-
-export class PacketOrderValidator {
-	maxTimestamp: number | null = null;
-	maxTimestampBeforeLastKeyPacket: number | null = null;
-
-	check(timestamp: number, type: PacketType) {
-		if (this.maxTimestamp === null) {
-			return type === 'key';
-		}
-
-		// A key packet starts a new GOP, making the current one the previous one
-		const maxTimestampOfPreviousGop = type === 'key' ? this.maxTimestamp : this.maxTimestampBeforeLastKeyPacket;
-		return maxTimestampOfPreviousGop === null || timestamp >= maxTimestampOfPreviousGop;
-	}
-
-	digest(timestamp: number, type: PacketType) {
-		if (!this.check(timestamp, type)) {
-			return false;
-		}
-
-		if (type === 'key') {
-			this.maxTimestampBeforeLastKeyPacket = this.maxTimestamp;
-		}
-		this.maxTimestamp = Math.max(this.maxTimestamp ?? -Infinity, timestamp);
-
-		return true;
+		throw new Error(validator.getOrderErrorMessage(timestampInSeconds, type));
 	}
 }
 

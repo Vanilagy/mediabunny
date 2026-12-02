@@ -1,1 +1,2 @@
 - Support changing video parameters mid-stream!
+- Timestamp gaps when decoding audio

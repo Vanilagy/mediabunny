@@ -316,6 +316,27 @@ const testSampleValidation = async (type: EncoderType) => {
 	expect(results.map(x => x === null)).toEqual([false, true, false, true]);
 };
 
+test('Video sample order', () => testSampleOrder(VIDEO));
+test('Audio sample order', () => testSampleOrder(AUDIO));
+
+const testSampleOrder = async (type: EncoderType) => {
+	const { encoder } = createMockedEncoder(type);
+
+	void pushSample(encoder, type, 1);
+	expect(() => pushSample(encoder, type, 0)).toThrow('Sample timestamps must not decrease within a sample stream.');
+	expect(encoder.pushable).toBe(true);
+
+	// Equal timestamps are fine, and a new sample stream may start anywhere
+	void pushSample(encoder, type, 1);
+	void pushSample(encoder, type, 2);
+	void encoder.push(null);
+	void pushSample(encoder, type, 0);
+	void encoder.end();
+
+	const results = await pullCount(encoder, 6);
+	expect(results.map(x => x === null)).toEqual([false, false, false, true, false, true]);
+};
+
 test('Video invalid push arguments', () => testInvalidPushArguments(VIDEO));
 test('Audio invalid push arguments', () => testInvalidPushArguments(AUDIO));
 

@@ -244,6 +244,34 @@ const testKeyPacketRequirement = async (type: DecoderType) => {
 	results.forEach(x => x?.close());
 };
 
+test('Video packet order', () => testPacketOrder(VIDEO));
+test('Audio packet order', () => testPacketOrder(AUDIO));
+
+const testPacketOrder = async (type: DecoderType) => {
+	const { decoder } = createMockedDecoder(type);
+	const message = 'cannot be smaller than the largest timestamp of the previous GOP';
+
+	void decoder.push(type.createPacket(0));
+	void decoder.push(type.createPacket(1, 'delta'));
+	void decoder.push(type.createPacket(2));
+	void decoder.push(type.createPacket(3, 'delta'));
+
+	// Jumping back past the previous GOP is rejected
+	expect(() => decoder.push(type.createPacket(1))).toThrow(message);
+	expect(() => decoder.push(type.createPacket(0, 'delta'))).toThrow(message);
+	expect(decoder.pushable).toBe(true);
+
+	// The rejected packets left no trace, and a new packet stream may start anywhere
+	void decoder.push(type.createPacket(4));
+	void decoder.push(null);
+	void decoder.push(type.createPacket(0));
+	void decoder.end();
+
+	const results = await pullCount(decoder, 8);
+	expect(results.map(x => x === null)).toEqual([false, false, false, false, false, true, false, true]);
+	results.forEach(x => x?.close());
+};
+
 test('Video backpressure', () => testBackpressure(VIDEO));
 test('Audio backpressure', () => testBackpressure(AUDIO));
 

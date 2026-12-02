@@ -30,7 +30,10 @@ export abstract class CustomVideoDecoder {
 	readonly codec!: VideoCodec;
 	/** The input video's decoder config. */
 	readonly config!: ExtendedVideoDecoderConfig;
-	/** The callback to call when a decoded VideoSample is available. */
+	/**
+	 * The callback to call when a decoded VideoSample is available. Samples must be passed in presentation order, which
+	 * starts over after every call to `flush()`.
+	 */
 	readonly onSample!: (sample: VideoSample) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;
@@ -62,7 +65,10 @@ export abstract class CustomAudioDecoder {
 	readonly codec!: AudioCodec;
 	/** The input audio's decoder config. */
 	readonly config!: ExtendedAudioDecoderConfig;
-	/** The callback to call when a decoded AudioSample is available. */
+	/**
+	 * The callback to call when a decoded AudioSample is available. Samples must be passed in presentation order, which
+	 * starts over after every call to `flush()`.
+	 */
 	readonly onSample!: (sample: AudioSample) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;
@@ -94,7 +100,11 @@ export abstract class CustomVideoEncoder {
 	readonly codec!: VideoCodec;
 	/** Config for the encoder. */
 	readonly config!: VideoEncoderConfig;
-	/** The callback to call when an EncodedPacket is available. */
+	/**
+	 * The callback to call when an EncodedPacket is available. Packets must be passed in decode order, and no packet
+	 * may have a smaller timestamp than the largest timestamp of the previous GOP. Both rules start over after every
+	 * call to `flush()`.
+	 */
 	readonly onPacket!: (packet: EncodedPacket, meta?: EncodedVideoChunkMetadata) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;
@@ -126,7 +136,11 @@ export abstract class CustomAudioEncoder {
 	readonly codec!: AudioCodec;
 	/** Config for the encoder. */
 	readonly config!: AudioEncoderConfig;
-	/** The callback to call when an EncodedPacket is available. */
+	/**
+	 * The callback to call when an EncodedPacket is available. Packets must be passed in decode order, and no packet
+	 * may have a smaller timestamp than the largest timestamp of the previous GOP. Both rules start over after every
+	 * call to `flush()`.
+	 */
 	readonly onPacket!: (packet: EncodedPacket, meta?: EncodedAudioChunkMetadata) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;

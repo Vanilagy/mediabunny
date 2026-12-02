@@ -1181,6 +1181,8 @@ export abstract class SampleEncoder<
 	/** @internal */
 	_dirty = false;
 	/** @internal */
+	_lastSampleTimestamp: number | null = null;
+	/** @internal */
 	_decoderConfig: AnyDecoderConfig | null = null;
 	/** @internal */
 	_error: unknown = null;
@@ -1254,13 +1256,16 @@ export abstract class SampleEncoder<
 	 * Within a sample stream, audio samples must keep the same sample rate and channel count, and video samples that
 	 * change in size are handled according to the encoding config's `sizeChangeBehavior`. A new sample stream may use
 	 * different parameters, and starts with a key packet.
+	 *
+	 * Within a sample stream, samples must be pushed in *presentation order*, so their timestamps may not decrease. Any
+	 * jump backwards requires pushing `null` first. Violating this rule throws an error.
 	 */
 	abstract push(sample: MediaSample | null): Promise<void> | null;
 
 	/**
 	 * Pulls the next encoded packet, encoded from the samples passed to `.push()`. Returns the next result instantly if
 	 * available. Otherwise, it returns a promise that resolves once an encoded packet becomes available. Every packet
-	 * carries the decoder config needed to decode it.
+	 * carries the decoder config needed to decode it. Packets are yielded in decode order.
 	 *
 	 * Returns or resolves to `null` to signal the end of an output stream, caused either by a call to `.end()` or
 	 * `.push(null)`.
@@ -1379,8 +1384,16 @@ export abstract class SampleEncoder<
 			if (sample._closed) {
 				throw new Error('Cannot encode a closed sample.');
 			}
+			if (this._lastSampleTimestamp !== null && sample.timestamp < this._lastSampleTimestamp) {
+				throw new Error(
+					`Sample timestamps must not decrease within a sample stream. Got ${sample.timestamp}s, but the`
+					+ ` previous sample's timestamp is ${this._lastSampleTimestamp}s. To jump to an earlier position,`
+					+ ` push null first.`,
+				);
+			}
 
 			this._validateSample(sample);
+			this._lastSampleTimestamp = sample.timestamp;
 
 			// Clone the sample to isolate it from whatever the outside does to it next. WebCodecs does the same
 			const clone = sample.clone() as MediaSample;
@@ -1388,6 +1401,7 @@ export abstract class SampleEncoder<
 			this._gcState.resources.add(clone);
 		} else {
 			this._resetSampleValidation();
+			this._lastSampleTimestamp = null;
 			this._pendingInputs.push(null);
 		}
 

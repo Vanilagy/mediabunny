@@ -88,7 +88,7 @@ import {
 	TRANSFER_CHARACTERISTICS_MAP,
 	uint8ArraysAreEqual,
 } from './misc';
-import { EncodedPacket } from './packet';
+import { EncodedPacket, PacketOrderValidator } from './packet';
 import {
 	fromAlaw,
 	fromUlaw,
@@ -680,6 +680,8 @@ export abstract class PacketDecoder<
 	/** @internal */
 	_lastDecoderConfig: AnyDecoderConfig | null = null;
 	/** @internal */
+	_packetOrderValidator = new PacketOrderValidator();
+	/** @internal */
 	_error: unknown = null;
 	/** @internal */
 	_hasError = false;
@@ -752,6 +754,10 @@ export abstract class PacketDecoder<
 	 *
 	 * The first packet of a new packet stream must be a key packet and contain a decoder config. You may push packets
 	 * with changing decoder configs, as long as every packet that changes the decoder config is a key packet.
+	 *
+	 * Within a packet stream, packets must be pushed in *contiguous decode order*, exactly as they appear in the
+	 * bitstream. Any non-contiguous jump, forwards or backwards, requires pushing `null` first. Violating this rule may
+	 * throw or lead to incorrect or inconsistent output.
 	 */
 	push(packet: EncodedPacket | null) {
 		if (packet !== null && !(packet instanceof EncodedPacket)) {
@@ -790,15 +796,24 @@ export abstract class PacketDecoder<
 			if (changedDecoderConfig && packet.type !== 'key') {
 				throw new Error('A packet that changes the decoder config must be a key packet.');
 			}
+			if (!this._packetOrderValidator.check(packet.timestamp, packet.type)) {
+				throw new Error(
+					this._packetOrderValidator.getOrderErrorMessage(packet.timestamp, packet.type)
+					+ ' Packets must be pushed in contiguous decode order; to jump to a different position in the'
+					+ ' stream, push null first.',
+				);
+			}
 
 			this._needsKeyPacket = false;
 			this._needsDecoderConfig = false;
 			if (decoderConfig) {
 				this._lastDecoderConfig = decoderConfig;
 			}
+			this._packetOrderValidator.digest(packet.timestamp, packet.type);
 		} else {
 			this._needsKeyPacket = true;
 			this._needsDecoderConfig = true;
+			this._packetOrderValidator = new PacketOrderValidator();
 		}
 
 		if (changedDecoderConfig) {
@@ -827,6 +842,7 @@ export abstract class PacketDecoder<
 	/**
 	 * Pulls the next decoded media data, decoded from the packets passed to `.push()`. Returns the next result
 	 * instantly if available. Otherwise, it returns a promise that resolves once decoded media data becomes available.
+	 * Within an output stream, media data is yielded in presentation order.
 	 *
 	 * Returns or resolves to `null` to signal the end of an output stream, caused either by a call to `.end()` or
 	 * `.push(null)`.
