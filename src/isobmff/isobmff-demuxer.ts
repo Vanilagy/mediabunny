@@ -280,6 +280,7 @@ type FragmentTrackData = {
 	startTimestampIsFinal: boolean;
 	trunSampleCounts: number[];
 	encryptionAuxInfo: SampleEncryptionAuxInfo | null;
+	dataEnd: number;
 };
 
 type FragmentTrackSample = {
@@ -2690,6 +2691,7 @@ export class IsobmffDemuxer extends Demuxer {
 							startTimestampIsFinal: false,
 							trunSampleCounts: [],
 							encryptionAuxInfo: null,
+							dataEnd: 0,
 						};
 						this.currentFragment.trackData.set(track.id, trackData);
 					}
@@ -2741,6 +2743,10 @@ export class IsobmffDemuxer extends Demuxer {
 
 					currentOffset += sampleSize;
 					fragmentTrackState.currentTimestamp += sampleDuration;
+				}
+
+				if (trackData && sampleCount > 0) {
+					trackData.dataEnd = Math.max(trackData.dataEnd, currentOffset);
 				}
 
 				fragmentTrackState.currentOffset = currentOffset;
@@ -3243,6 +3249,9 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 
 	nextEac3Frames = new WeakMap<EncodedPacket, EncodedPacket>();
 
+	lastSampleInFile: { fileSize: number; sampleIndex: number | null } | null = null;
+	lastFragmentedSampleInFile: { fileSize: number; fragment: Fragment | null; sampleIndex: number } | null = null;
+
 	constructor(public internalTrack: InternalTrack) {}
 
 	abstract getType(): TrackType;
@@ -3354,14 +3363,35 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 		const timestampInTimescale = this.mapTimestampIntoTimescale(timestamp);
 
 		const sampleTable = this.internalTrack.demuxer.getSampleTableForTrack(this.internalTrack);
-		const sampleIndex = getSampleIndexForTimestamp(sampleTable, timestampInTimescale);
+		let sampleIndex = getSampleIndexForTimestamp(sampleTable, timestampInTimescale);
+
+		// The last packet is the one presented last among the packets that packet iteration yields, which stops at the
+		// first sample whose data isn't in the file. Finite timestamps past that data still get null, so that a
+		// timestamp grid there doesn't repeat the last frame.
+		const fileSize = this.internalTrack.demuxer.reader.fileSize;
+		const isLastPacketLookup = timestamp === Infinity && fileSize !== null;
+		if (isLastPacketLookup) {
+			if (this.lastSampleInFile?.fileSize !== fileSize) {
+				const sampleCount = countSamplesInFile(sampleTable, fileSize);
+				this.lastSampleInFile = {
+					fileSize,
+					sampleIndex: sampleCount < sampleTable.sampleCount
+						? getLastSampleIndex(sampleTable, sampleCount)
+						: null,
+				};
+			}
+
+			sampleIndex = this.lastSampleInFile.sampleIndex ?? sampleIndex;
+		}
+
 		const regularPacket = await this.fetchPacketForSampleIndex(sampleIndex, options, timestampInTimescale);
 
 		if (!this.internalTrack.demuxer.isFragmented) {
 			return regularPacket;
 		}
 
-		const fragmentedPacket = await this.performFragmentedLookup(
+		let landsPastFileEnd = false;
+		let fragmentedPacket = await this.performFragmentedLookup(
 			null,
 			(fragment) => {
 				const trackData = fragment.trackData.get(this.internalTrack.id);
@@ -3378,12 +3408,22 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 				const sampleIndex = index !== -1 ? trackData.presentationTimestamps[index]!.sampleIndex : -1;
 				const correctSampleFound = index !== -1 && timestampInTimescale < trackData.endTimestamp;
 
+				if (index !== -1) {
+					landsPastFileEnd = fileSize !== null && trackData.dataEnd > fileSize;
+				}
+
 				return { sampleIndex, correctSampleFound };
 			},
 			timestampInTimescale,
 			timestampInTimescale,
 			options,
 		);
+
+		if (isLastPacketLookup && landsPastFileEnd) {
+			// The file ends inside the data of the fragment the lookup landed on, so an earlier fragment can hold the
+			// last packet.
+			fragmentedPacket = await this.fetchLastFragmentedPacketInFile(fileSize, options);
+		}
 
 		if (!regularPacket || !fragmentedPacket) {
 			return regularPacket ?? fragmentedPacket;
@@ -3573,6 +3613,50 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			Infinity,
 			options,
 		);
+	}
+
+	private async fetchLastFragmentedPacketInFile(fileSize: number, options: PacketRetrievalOptions) {
+		if (this.lastFragmentedSampleInFile?.fileSize !== fileSize) {
+			const best = { fragment: null as Fragment | null, sampleIndex: -1, timestamp: -Infinity };
+			let iterationEnded = false;
+
+			await this.performFragmentedLookup(
+				null,
+				(fragment) => {
+					const keepGoing = { sampleIndex: -1, correctSampleFound: false };
+					const trackData = fragment.trackData.get(this.internalTrack.id);
+					if (!trackData || iterationEnded) {
+						return keepGoing;
+					}
+
+					// Iteration ends at the first sample whose data isn't in the file
+					let sampleCount = trackData.samples.length;
+					if (trackData.dataEnd > fileSize) {
+						sampleCount = trackData.samples.findIndex(x => x.byteOffset + x.byteSize > fileSize);
+						iterationEnded = true;
+					}
+
+					const { presentationTimestamps } = trackData;
+					const index = findLastIndex(presentationTimestamps, x => x.sampleIndex < sampleCount);
+					const entry = presentationTimestamps[index];
+					if (entry && entry.presentationTimestamp >= best.timestamp) {
+						best.fragment = fragment;
+						best.sampleIndex = entry.sampleIndex;
+						best.timestamp = entry.presentationTimestamp;
+					}
+
+					return keepGoing;
+				},
+				-Infinity, // Use -Infinity as a search timestamp to avoid using the lookup entries
+				Infinity,
+				options,
+			);
+
+			this.lastFragmentedSampleInFile = { fileSize, fragment: best.fragment, sampleIndex: best.sampleIndex };
+		}
+
+		const { fragment, sampleIndex } = this.lastFragmentedSampleInFile;
+		return fragment && this.fetchPacketInFragment(fragment, sampleIndex, options, Infinity);
 	}
 
 	private async fetchPacketForSampleIndex(
@@ -4224,10 +4308,56 @@ const getSampleInfo = (sampleTable: SampleTable, sampleIndex: number): SampleInf
 	};
 };
 
+const countSamplesInFile = (sampleTable: SampleTable, fileSize: number) => {
+	// The size of the data of the given samples, which are contiguous within a chunk
+	const getDataSize = (startSampleIndex: number, endSampleIndex: number) => sampleTable.sampleSizes.length === 1
+		? sampleTable.sampleSizes[0]! * (endSampleIndex - startSampleIndex)
+		: sampleTable.cumulativeSampleSizes![endSampleIndex]! - sampleTable.cumulativeSampleSizes![startSampleIndex]!;
+
+	for (let i = 0; i < sampleTable.sampleToChunk.length; i++) {
+		const chunkEntry = sampleTable.sampleToChunk[i]!;
+		const nextEntry = sampleTable.sampleToChunk[i + 1];
+		const chunkCount = Math.min(
+			nextEntry ? nextEntry.startChunkIndex : Infinity,
+			sampleTable.chunkOffsets.length,
+		) - chunkEntry.startChunkIndex;
+
+		for (let j = 0; j < chunkCount; j++) {
+			const startSampleIndex = chunkEntry.startSampleIndex + j * chunkEntry.samplesPerChunk;
+			if (startSampleIndex >= sampleTable.sampleCount) {
+				return sampleTable.sampleCount;
+			}
+
+			const endSampleIndex = Math.min(startSampleIndex + chunkEntry.samplesPerChunk, sampleTable.sampleCount);
+			const chunkOffset = sampleTable.chunkOffsets[chunkEntry.startChunkIndex + j]!;
+			if (chunkOffset + getDataSize(startSampleIndex, endSampleIndex) <= fileSize) {
+				continue; // The entire chunk fits
+			}
+
+			for (let sampleIndex = startSampleIndex; sampleIndex < endSampleIndex; sampleIndex++) {
+				if (chunkOffset + getDataSize(startSampleIndex, sampleIndex + 1) > fileSize) {
+					return sampleIndex;
+				}
+			}
+		}
+	}
+
+	return sampleTable.sampleCount;
+};
+
+const getLastSampleIndex = (sampleTable: SampleTable, sampleCount: number) => {
+	if (sampleTable.sortedCompositionTimeOffsets) {
+		return performPresentationTimeLookup(sampleTable, Infinity, false, sampleCount);
+	}
+
+	return sampleCount - 1;
+};
+
 const performPresentationTimeLookup = (
 	sampleTable: SampleTable,
 	timestamp: number,
 	keyFramesOnly: boolean,
+	sampleCount = sampleTable.sampleCount,
 ) => {
 	const entries = sampleTable.sortedCompositionTimeOffsets!;
 	let bestSampleIndex = -1;
@@ -4244,6 +4374,7 @@ const performPresentationTimeLookup = (
 		let sampleIndex = entry.lastTimestamp <= timestamp
 			? entry.startIndex + entry.count - 1
 			: findFirstSampleInEntry(sampleTable, entry, (_, otherTimestamp) => otherTimestamp > timestamp) - 1;
+		sampleIndex = Math.min(sampleIndex, sampleCount - 1);
 		if (keyFramesOnly) {
 			const keySampleIndex = binarySearchLessOrEqual(sampleTable.keySampleIndices!, sampleIndex, x => x);
 			sampleIndex = sampleTable.keySampleIndices![keySampleIndex] ?? -1;
