@@ -37,6 +37,7 @@ class FakeVideoDecoder extends CustomVideoDecoder {
 	static failing = false;
 
 	decodedCount = 0;
+	flushedCount = 0;
 	closed = false;
 
 	static override supports(codec: VideoCodec) {
@@ -62,7 +63,9 @@ class FakeVideoDecoder extends CustomVideoDecoder {
 		}));
 	}
 
-	flush() {}
+	flush() {
+		this.flushedCount++;
+	}
 
 	close() {
 		this.closed = true;
@@ -159,9 +162,17 @@ test('Timestamp iterator closes its decoder when an idle input is disposed', asy
 	await testDecoderClosed(sink => sink.samplesAtTimestamps(QUERY_TIMESTAMPS), 'idleDispose');
 });
 
+test('Range iterator closes its decoder on a decoder error while parked', async () => {
+	await testDecoderClosed(sink => sink.samples(), 'idleDecoderError');
+});
+
+test('Timestamp iterator closes its decoder on a decoder error while parked', async () => {
+	await testDecoderClosed(sink => sink.samplesAtTimestamps(QUERY_TIMESTAMPS), 'idleDecoderError');
+});
+
 const testDecoderClosed = async (
 	createIterator: (sink: VideoSampleSink) => AsyncGenerator<VideoSample | null, void, unknown>,
-	cause: 'dispose' | 'decoderError' | 'throw' | 'idleDispose',
+	cause: 'dispose' | 'decoderError' | 'throw' | 'idleDispose' | 'idleDecoderError',
 ) => {
 	using input = new Input({
 		source: new FilePathSource(path.join(__dirname, '../public/frames.webm')),
@@ -190,6 +201,16 @@ const testDecoderClosed = async (
 		input.dispose();
 		// Returning the iterator before this assertion would mask the leak.
 		await vi.waitFor(() => expect(decoder.closed).toBe(true)).finally(() => iterator.return());
+		return;
+	}
+
+	if (cause === 'idleDecoderError') {
+		const flushedBefore = decoder.flushedCount;
+		decoder.onError(new Error('Decoding failed'));
+		// Advancing or returning the iterator before this assertion would mask the parked pump leak.
+		await vi.waitFor(() => expect(decoder.closed).toBe(true));
+		expect(decoder.flushedCount).toBe(flushedBefore);
+		await expect(iterator.next()).rejects.toThrow('Decoding failed');
 		return;
 	}
 
