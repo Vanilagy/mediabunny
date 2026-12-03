@@ -9,6 +9,7 @@
 import { Demuxer } from './demuxer';
 import { Input } from './input';
 import { IsobmffDemuxer } from './isobmff/isobmff-demuxer';
+import { isLegacyQuickTime } from './isobmff/legacy-quicktime';
 import type { PsshBox } from './isobmff/isobmff-misc';
 import {
 	EBMLId,
@@ -137,6 +138,10 @@ export class Mp4InputFormat extends IsobmffInputFormat {
 			return majorBrand !== 'qt  ' ? 0 : null;
 		}
 
+		if (await isLegacyQuickTime(input._reader)) {
+			return null;
+		}
+
 		let pos = 0;
 		for (let iter = 0; iter < 10; iter++) { // Bounded loop
 			let slice = input._reader.requestSlice(pos, 8);
@@ -207,6 +212,10 @@ export class QuickTimeInputFormat extends IsobmffInputFormat {
 	/** @internal */
 	async _getMatchPosition(input: Input) {
 		const majorBrand = await this._getMajorBrand(input);
+		if (majorBrand === null) {
+			return await isLegacyQuickTime(input._reader) ? 0 : null;
+		}
+
 		return majorBrand === 'qt  ' ? 0 : null;
 	}
 
