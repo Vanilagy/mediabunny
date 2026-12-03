@@ -70,7 +70,7 @@ const abandonDecoder = async (type: 'video' | 'audio', packets: EncodedPacket[])
 	return {
 		collected: observeCollection(decoder),
 		codec: decoder._decoder,
-		samples: decoder._results.filter(x => x !== null),
+		samples: decoder._results.filter(x => x !== null) as AudioSample[],
 	};
 };
 
@@ -228,7 +228,8 @@ const MP3_DECODER_CONFIG: ExtendedAudioDecoderConfig = {
 };
 
 const createMp3Packet = (index: number) => new EncodedPacket({
-	data: new Uint8Array(4),
+	// An MPEG-1 Layer III frame header at 48 kHz in mono
+	data: new Uint8Array([0xff, 0xfb, 0x94, 0xc0]),
 	type: 'key',
 	timestamp: index / 10,
 	duration: 0.1,

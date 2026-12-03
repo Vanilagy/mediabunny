@@ -1852,7 +1852,7 @@ export class CoderRef<T extends object> {
 export type CoderGcState = {
 	finished: boolean;
 	resources: Set<Closable>;
-	queues: (Closable | null)[][];
+	queues: (Closable | Generator<unknown, void, void> | null)[][];
 	customCoder: {
 		coder: Closable<MaybePromise<void>>;
 		serializer: CallSerializer;
@@ -1872,7 +1872,10 @@ export const createCoderGcRegistry = (leakMessage: string) => {
 		}
 		for (const queue of state.queues) {
 			for (const item of queue) {
-				item?.close();
+				// Generators produce their items lazily, so they hold nothing yet
+				if (item && !isGenerator(item)) {
+					item.close();
+				}
 			}
 		}
 		if (state.customCoder) {
@@ -1890,4 +1893,8 @@ export const createCoderGcRegistry = (leakMessage: string) => {
 
 		Logging._error(leakMessage);
 	});
+};
+
+export const isGenerator = (value: unknown): value is Generator<unknown, void, void> => {
+	return typeof value === 'object' && value !== null && 'next' in value;
 };

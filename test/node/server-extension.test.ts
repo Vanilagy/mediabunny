@@ -33,6 +33,7 @@ import { BufferTarget } from '../../src/target.js';
 import { Conversion } from '../../src/conversion.js';
 import { EncodedAudioPacketSource, VideoSampleSource } from '../../src/media-source.js';
 import { buildQuantizerEncodeOptions, Quality } from '../../src/encode.js';
+import { AudioPacketDecoder } from '../../src/decode.js';
 import { AvFrameVideoSampleResource } from '../../packages/server/src/video-sample.js';
 import { AvFrameAudioSampleResource } from '../../packages/server/src/audio-sample.js';
 import { toAvFrame } from '../../packages/server/src/index.js';
@@ -2692,6 +2693,8 @@ describe('Audio', async () => {
 	const timestampTest = async (codec: AudioCodec, startTimestamp: number) => {
 		let previousPacket: EncodedPacket | null = null;
 		let previousSample: AudioSample | null = null;
+		const packets: EncodedPacket[] = [];
+		const libavSamples: [number, number][] = [];
 
 		const testDuration = codec !== 'opus';
 		const testSampleStart = codec !== 'vorbis';
@@ -2707,6 +2710,7 @@ describe('Audio', async () => {
 				expect(packet.timestamp).toBeCloseTo(previousPacket!.timestamp + previousPacket!.duration);
 			}
 			previousPacket = packet;
+			packets.push(packet);
 		}, async (sample, i) => {
 			if (i === 0) {
 				if (testSampleStart) {
@@ -2718,7 +2722,27 @@ describe('Audio', async () => {
 				expect(sample.timestamp).toBeCloseTo(previousSample!.timestamp + previousSample!.duration);
 			}
 			previousSample = sample;
+			libavSamples.push([sample.timestamp, sample.numberOfFrames]);
 		}, startTimestamp);
+
+		// Deriving the timestamps from the packets has to arrive at exactly the ones libav outputs itself
+		const decoder = new AudioPacketDecoder();
+		for (const packet of packets) {
+			void decoder.push(packet);
+		}
+		void decoder.end();
+
+		const samples: [number, number][] = [];
+		while (true) {
+			const sample = await decoder.pull();
+			if (!sample) {
+				break;
+			}
+
+			samples.push([sample.timestamp, sample.numberOfFrames]);
+			sample.close();
+		}
+		expect(samples).toEqual(libavSamples);
 	};
 
 	const encodeDecodeTest = async (

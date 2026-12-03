@@ -326,15 +326,16 @@ const testSampleOrder = async (type: EncoderType) => {
 	expect(() => pushSample(encoder, type, 0)).toThrow('Sample timestamps must not decrease within a sample stream.');
 	expect(encoder.pushable).toBe(true);
 
-	// Equal timestamps are fine, and a new sample stream may start anywhere
+	// Equal timestamps are fine (audio drops the fully overlapping sample), and a new sample stream may start anywhere
 	void pushSample(encoder, type, 1);
 	void pushSample(encoder, type, 2);
 	void encoder.push(null);
 	void pushSample(encoder, type, 0);
 	void encoder.end();
 
-	const results = await pullCount(encoder, 6);
-	expect(results.map(x => x === null)).toEqual([false, false, false, true, false, true]);
+	const results = await pullUntilNull(encoder);
+	expect(results.length).toBe(type === VIDEO ? 3 : 2);
+	expect(await pullUntilNull(encoder)).toHaveLength(1);
 };
 
 test('Video invalid push arguments', () => testInvalidPushArguments(VIDEO));
@@ -1711,6 +1712,68 @@ test('Audio PCM backpressure', async () => {
 	expect(encoder.pullable).toBe(false);
 });
 
+test('Audio gaps and overlaps', async () => {
+	const encoder = new AudioSampleEncoder({ codec: 'pcm-f32' });
+
+	const pushFilledSample = (startFrame: number, numberOfFrames: number, value: number) => {
+		using sample = new AudioSample({
+			format: 'f32',
+			data: new Float32Array(numberOfFrames).fill(value),
+			numberOfChannels: 1,
+			sampleRate: AUDIO_SAMPLE_RATE,
+			timestamp: startFrame / AUDIO_SAMPLE_RATE,
+		});
+		void encoder.push(sample);
+	};
+
+	pushFilledSample(0, 1000, 0.125);
+	// Small gap, gets ignored
+	pushFilledSample(1032, 1000, 0.25);
+	// Another small gap, adds up with the previous one and gets padded
+	pushFilledSample(2064, 1000, 0.375);
+	// Gap, gets padded with silence
+	pushFilledSample(4064, 1000, 0.5);
+	// Small overlap, gets ignored
+	pushFilledSample(5032, 1000, 0.625);
+	// Another small overlap, adds up with the previous one and gets trimmed
+	pushFilledSample(6000, 1000, 0.75);
+	// Overlap, gets trimmed
+	pushFilledSample(6500, 1000, 0.875);
+	// Full overlap, gets dropped
+	pushFilledSample(6600, 500, 1);
+	pushFilledSample(7500, 500, -0.125);
+	void encoder.end();
+
+	const packets = await pullUntilNull(encoder as unknown as AnySampleEncoder);
+	expect(packets[0]!.timestamp).toBe(0);
+
+	// Collapse the output into runs of [frame count, value]
+	const runs: [number, number][] = [];
+	for (const packet of packets) {
+		for (const value of new Float32Array(packet.data.slice().buffer)) {
+			const lastRun = runs.at(-1);
+			if (lastRun && lastRun[1] === value) {
+				lastRun[0]++;
+			} else {
+				runs.push([1, value]);
+			}
+		}
+	}
+
+	expect(runs).toEqual([
+		[1000, 0.125],
+		[1000, 0.25],
+		[64, 0],
+		[1000, 0.375],
+		[1000, 0],
+		[1000, 0.5],
+		[1000, 0.625],
+		[936, 0.75],
+		[500, 0.875],
+		[500, -0.125],
+	]);
+});
+
 test('Audio resampling', async () => {
 	const { encoder, mock } = createMockedEncoder(AUDIO, {}, { transform: { sampleRate: 24000 } });
 
@@ -1804,7 +1867,7 @@ test('Video encoding with WebCodecs', async () => {
 test('Audio encoding with WebCodecs', async () => {
 	const encoder = new AudioSampleEncoder({ codec: 'opus', quality: new Quality('medium') });
 
-	for (const start of [0, 1]) {
+	for (const start of [0.5, 1.5]) {
 		for (let i = 0; i < 3; i++) {
 			using sample = createAudioSample(i, AUDIO_CHANNELS);
 			sample.setTimestamp(start + AUDIO_SAMPLE_DURATION * i);
@@ -1822,9 +1885,9 @@ test('Audio encoding with WebCodecs', async () => {
 	const decoderConfig = first[0]!.decoderConfig;
 	assert(decoderConfig);
 	expect([...first, ...second].every(x => x.decoderConfig === decoderConfig)).toBe(true);
-	const preSkip = first[0]!.timestamp;
+	const preSkip = first[0]!.timestamp - 0.5;
 	expect(preSkip).toBeLessThanOrEqual(0);
-	expect(second[0]!.timestamp).toBeCloseTo(1 + preSkip, 10);
+	expect(second[0]!.timestamp).toBeCloseTo(1.5 + preSkip, 10);
 	expect(second.length).toBe(first.length);
 });
 

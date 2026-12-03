@@ -21,7 +21,7 @@ import { EncodedPacketSink } from '../../src/media-sink.js';
 import { assert, isThenable, last, MaybePromise, promiseWithResolvers } from '../../src/misc.js';
 import { EncodedPacket, PacketType } from '../../src/packet.js';
 import { fromAlaw, fromUlaw } from '../../src/pcm.js';
-import { AudioSample, VideoSample } from '../../src/sample.js';
+import { AudioSample, MAX_SILENCE_SAMPLE_FRAMES, VideoSample } from '../../src/sample.js';
 import { UrlSource } from '../../src/source.js';
 
 afterEach(() => {
@@ -95,8 +95,9 @@ const AUDIO: DecoderType = {
 	getMockClass: () => MockAudioDecoder,
 	getCustomDecoderClass: () => TestCustomAudioDecoder,
 	createDecoder: options => new AudioPacketDecoder(options),
+	// Starts with the TOC byte of a 20 ms Opus frame
 	createPacket: (index, type = 'key', decoderConfig = AUDIO_DECODER_CONFIG) => new EncodedPacket({
-		data: new Uint8Array(8),
+		data: new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 0]),
 		type,
 		timestamp: AUDIO_PACKET_DURATION * index,
 		duration: AUDIO_PACKET_DURATION,
@@ -108,6 +109,8 @@ const AUDIO: DecoderType = {
 		codec: 'mp4a.40.2',
 		sampleRate: AUDIO_SAMPLE_RATE,
 		numberOfChannels: AUDIO_CHANNELS,
+		// AAC-LC at 48 kHz in stereo, with 960-sample frames
+		description: new Uint8Array([0x11, 0x94]),
 	},
 	foreignDecoderConfig: VIDEO_DECODER_CONFIG,
 	packetDuration: AUDIO_PACKET_DURATION,
@@ -528,7 +531,7 @@ const testClose = async (type: DecoderType) => {
 	}
 	await tick();
 
-	const queued = [...decoder._results];
+	const queued = [...decoder._results] as (VideoSample | AudioSample | null)[];
 	expect(queued.length).toBe(3);
 
 	decoder.close();
@@ -601,7 +604,7 @@ const testCloseAfterEnd = async (type: DecoderType) => {
 	const finished = second.decoder.end();
 	await tick();
 
-	const queued = [...second.decoder._results];
+	const queued = [...second.decoder._results] as (VideoSample | AudioSample | null)[];
 	expect(queued.length).toBe(3);
 
 	second.decoder.close();
@@ -843,7 +846,7 @@ const testCloseWithUnpulledError = async (type: DecoderType) => {
 	}
 	await tick();
 
-	const queued = [...decoder._results];
+	const queued = [...decoder._results] as (VideoSample | AudioSample | null)[];
 	expect(queued.length).toBe(2);
 	decoder.close();
 	expect(queued.every(x => x!._closed)).toBe(true);
@@ -1177,6 +1180,43 @@ const pullCount = async (decoder: AnyPacketDecoder, count: number) => {
 
 	return results;
 };
+
+test('Audio custom decoder timestamps', async () => {
+	registerCustomDecoder(AUDIO);
+	customHooks.decode = (_, customDecoder) => {
+		assert(customDecoder instanceof TestCustomAudioDecoder);
+		customDecoder.onSample(new AudioSample({
+			format: 'f32',
+			data: new Float32Array(AUDIO_CHANNELS * AUDIO_PACKET_FRAMES),
+			numberOfChannels: AUDIO_CHANNELS,
+			sampleRate: AUDIO_SAMPLE_RATE,
+			timestamp: 0,
+		}));
+	};
+	const decoder = AUDIO.createDecoder();
+
+	for (let i = 0; i < 3; i++) {
+		void decoder.push(AUDIO.createPacket(i));
+	}
+	const jumpedPacket = AUDIO.createPacket(3);
+	void decoder.push(jumpedPacket.clone({ timestamp: jumpedPacket.timestamp + 0.5 }));
+	void decoder.end();
+
+	// The gap left by the jump gets filled with silence
+	const samples = await pullUntilNull(decoder);
+	const silenceTimestamps: number[] = [];
+	for (let frame = 0; frame < 0.5 * AUDIO_SAMPLE_RATE; frame += MAX_SILENCE_SAMPLE_FRAMES) {
+		silenceTimestamps.push(3 * AUDIO_PACKET_DURATION + frame / AUDIO_SAMPLE_RATE);
+	}
+	expectTimestamps(samples, [
+		0,
+		AUDIO_PACKET_DURATION,
+		2 * AUDIO_PACKET_DURATION,
+		...silenceTimestamps,
+		0.5 + 3 * AUDIO_PACKET_DURATION,
+	]);
+	samples.forEach(x => x.close());
+});
 
 test('Video custom decoder close', () => testCustomDecoderClose(VIDEO));
 test('Audio custom decoder close', () => testCustomDecoderClose(AUDIO));
@@ -2081,14 +2121,153 @@ test('PCM timestamps', async () => {
 	// Packets without a whole frame are dropped, and so are partial trailing frames
 	void decoder.push(createPacket(0, 0.6, 3));
 	void decoder.push(createPacket(1, 0.6, 3));
-	// Far off, so the timeline resyncs
+	// Far off, so the timeline resyncs and the gap gets filled with silence
 	void decoder.push(createPacket(1, 5));
+	// Within a frame again, and long enough that the deviation doesn't reach a whole packet
+	void decoder.push(createPacket(6, 5.5));
+	// Resyncs back into audio that was already output, so this packet is dropped and the next one trimmed
+	void decoder.push(createPacket(2, 6));
+	void decoder.push(createPacket(3, 20 / 3));
+	void decoder.push(createPacket(1, 23 / 3));
 	void decoder.end();
 
 	const samples = await pullUntilNull(decoder) as AudioSample[];
-	expect(samples.map(x => [x.timestamp, x.numberOfFrames])).toEqual([[0, 1], [1 / 3, 1], [2 / 3, 1], [5, 1]]);
+	expect(samples.map(x => [x.timestamp, x.numberOfFrames])).toEqual([
+		[0, 1],
+		[1 / 3, 1],
+		[2 / 3, 1],
+		[1, 12],
+		[5, 1],
+		[16 / 3, 6],
+		[22 / 3, 1],
+		[23 / 3, 1],
+	]);
+
+	// Silence comes in the same format as the decoded audio around it
+	expect(samples.every(x => x.format === 's16' && x.numberOfChannels === 2)).toBe(true);
+	const silence = new Int16Array(24);
+	samples[3]!.copyTo(silence, { planeIndex: 0, format: 's16' });
+	expect(silence.every(x => x === 0)).toBe(true);
+
 	samples.forEach(x => x.close());
 });
+
+test('Audio silence for a long gap', async () => {
+	const decoder = new AudioPacketDecoder({ highWaterMark: 2 });
+	const decoderConfig: ExtendedAudioDecoderConfig = {
+		type: 'audio',
+		codec: 'pcm-f32',
+		sampleRate: 48000,
+		numberOfChannels: 2,
+	};
+	const createPacket = (timestamp: number) => new EncodedPacket({
+		data: new Uint8Array(8 * 480),
+		type: 'key',
+		timestamp,
+		duration: 0.01,
+		decoderConfig,
+	});
+
+	// A year of silence, which only works out if it's produced as it gets pulled
+	expect(decoder.push(createPacket(0))).toBe(null);
+	const backpressure = decoder.push(createPacket(365 * 24 * 3600));
+	assert(backpressure);
+	const backpressureSettlement = trackSettlement(backpressure);
+
+	for (let i = 0; i < 3; i++) {
+		const sample = await decoder.pull();
+		assert(sample);
+		expect(sample.timestamp).toBeCloseTo(i === 0 ? 0 : 0.01 + (i - 1) * MAX_SILENCE_SAMPLE_FRAMES / 48000, 10);
+		expect(sample.numberOfFrames).toBe(i === 0 ? 480 : MAX_SILENCE_SAMPLE_FRAMES);
+		sample.close();
+	}
+
+	// The pending silence takes up room like any other sample
+	await tick();
+	expect(backpressureSettlement.settled).toBe(false);
+
+	decoder.close();
+});
+
+test('AAC timestamp jitter and jumps', () => testTimestampJitterAndJumps('/demo.mp4'));
+test('Opus timestamp jitter and jumps', () => testTimestampJitterAndJumps('/preroll-test.opus'));
+test('Vorbis timestamp jitter and jumps', () => testTimestampJitterAndJumps('/vorbis-eos.ogg'));
+test('MP3 timestamp jitter and jumps', () => testTimestampJitterAndJumps('/Toothsome-Meme.VBRv2.mp3'));
+test('FLAC timestamp jitter and jumps', () => testTimestampJitterAndJumps('/sample.flac'));
+
+const testTimestampJitterAndJumps = async (path: string) => {
+	using input = new Input({
+		source: new UrlSource(path),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryAudioTrack();
+	assert(track);
+
+	const packets: EncodedPacket[] = [];
+	for await (const packet of new EncodedPacketSink(track).packets()) {
+		packets.push(packet);
+		if (packets.length === 40) {
+			break;
+		}
+	}
+
+	// Jitter by a quarter of the shortest packet, but not where the timeline starts or jumps, since it syncs to those
+	const jumpIndex = 20;
+	const minDuration = Math.min(...packets.map(x => x.duration).filter(x => x > 0));
+	const modifiedPackets = packets.map((packet, i) => {
+		const jitter = i < 2 || i === jumpIndex ? 0 : (i % 2 === 0 ? 1 : -1) * 0.25 * minDuration;
+		const jump = i >= jumpIndex ? 0.5 : 0;
+		return packet.clone({ timestamp: packet.timestamp + jitter + jump });
+	});
+
+	const referenceTimestamps = await decodeTimestamps(packets);
+	const actualTimestamps = await decodeTimestamps(modifiedPackets);
+	expect(referenceTimestamps.length).toBeGreaterThan(30);
+
+	// From the jump on, everything is shifted, and the gap it leaves gets filled with silence
+	const jumpTimestamp = packets[jumpIndex]!.timestamp;
+	const jumpOutputIndex = referenceTimestamps.findIndex(x => x >= jumpTimestamp - 1e-6);
+	const sampleRate = await track.getSampleRate();
+	const silenceTimestamps: number[] = [];
+	for (let frame = 0; frame < 0.5 * sampleRate; frame += MAX_SILENCE_SAMPLE_FRAMES) {
+		silenceTimestamps.push(referenceTimestamps[jumpOutputIndex]! + frame / sampleRate);
+	}
+	const expectedTimestamps = [
+		...referenceTimestamps.slice(0, jumpOutputIndex),
+		...silenceTimestamps,
+		...referenceTimestamps.slice(jumpOutputIndex).map(x => x + 0.5),
+	];
+
+	expect(actualTimestamps.length).toBe(expectedTimestamps.length);
+	for (let i = 0; i < expectedTimestamps.length; i++) {
+		expect(actualTimestamps[i]).toBeCloseTo(expectedTimestamps[i]!, 6);
+	}
+};
+
+const decodeTimestamps = async (packets: EncodedPacket[]) => {
+	const decoder = new AudioPacketDecoder();
+
+	const produce = async () => {
+		for (const packet of packets) {
+			const backpressure = decoder.push(packet);
+			if (backpressure) await backpressure;
+		}
+
+		void decoder.end();
+	};
+
+	const [, samples] = await Promise.all([produce(), pullUntilNull(decoder)]) as [void, AudioSample[]];
+	samples.forEach(x => x.close());
+
+	// Silence comes in the same format as the decoded audio around it
+	const { format, numberOfChannels, sampleRate } = samples[0]!;
+	for (const sample of samples) {
+		expect([sample.format, sample.numberOfChannels, sample.sampleRate])
+			.toEqual([format, numberOfChannels, sampleRate]);
+	}
+
+	return samples.map(x => x.timestamp);
+};
 
 const pullUntilNull = async (decoder: AnyPacketDecoder) => {
 	const samples: (VideoSample | AudioSample)[] = [];

@@ -39,6 +39,7 @@ import {
 	determineVideoPacketType,
 	extractNalUnitTypeForAvc,
 	extractNalUnitTypeForHevc,
+	getAudioPacketDuration,
 	HevcNalUnitType,
 	iterateAvcNalUnits,
 	iterateHevcNalUnits,
@@ -73,6 +74,7 @@ import {
 	isAllowSharedBufferSource,
 	isAndroid,
 	isChromium,
+	isGenerator,
 	isWebKit,
 	last,
 	MATRIX_COEFFICIENTS_MAP,
@@ -81,7 +83,6 @@ import {
 	promiseWithResolvers,
 	removeItem,
 	Rotation,
-	roundToDivisor,
 	SetOptional,
 	toDataView,
 	toUint8Array,
@@ -114,7 +115,13 @@ import {
 	PCM_FORMAT_U8,
 	PCM_FORMAT_ULAW,
 } from './pcm';
-import { AudioSample, VideoSample, VideoSamplePixelFormat } from './sample';
+import {
+	AudioSample,
+	getBytesPerSample,
+	MAX_SILENCE_SAMPLE_FRAMES,
+	VideoSample,
+	VideoSamplePixelFormat,
+} from './sample';
 
 polyfillSymbolDispose();
 
@@ -662,7 +669,7 @@ export abstract class PacketDecoder<
 	MediaSample extends VideoSample | AudioSample,
 > {
 	/** @internal */
-	_results: (MediaSample | null)[] = [];
+	_results: (MediaSample | Generator<MediaSample, void, void> | null)[] = [];
 	/** @internal */
 	_pendingPulls: ReturnType<typeof promiseWithResolvers<MediaSample | null>>[] = [];
 	/** @internal */
@@ -855,8 +862,20 @@ export abstract class PacketDecoder<
 			throw new Error('Cannot pull past the end of the decoder.');
 		}
 
-		if (this._results.length > 0) {
-			const result = this._results.shift() as MediaSample | null;
+		while (this._results.length > 0) {
+			const result = this._results[0];
+			if (isGenerator(result)) {
+				const next = result.next();
+				if (!next.done) {
+					return next.value;
+				}
+
+				this._results.shift();
+				this._handleDequeue();
+				continue;
+			}
+
+			this._results.shift();
 
 			if (result) {
 				this._handleDequeue();
@@ -865,7 +884,7 @@ export abstract class PacketDecoder<
 				this._finishedResolver.resolve();
 			}
 
-			return result;
+			return result as MediaSample | null;
 		}
 
 		if (this._hasError) {
@@ -920,7 +939,9 @@ export abstract class PacketDecoder<
 		}
 
 		for (const result of this._results) {
-			result?.close();
+			if (result && !isGenerator(result)) {
+				result.close();
+			}
 		}
 		this._results.length = 0;
 		this._pullable = false;
@@ -1079,7 +1100,22 @@ export abstract class PacketDecoder<
 	}
 
 	/** @internal */
-	_emit(result: MediaSample | null) {
+	_emit(result: MediaSample | Generator<MediaSample, void, void> | null) {
+		if (isGenerator(result)) {
+			// Serve the pulls already waiting, and produce the rest as it gets pulled
+			while (this._pendingPulls.length > 0) {
+				const next = result.next();
+				if (next.done) {
+					return;
+				}
+
+				this._emit(next.value);
+			}
+
+			this._results.push(result);
+			return;
+		}
+
 		const pendingPull = this._pendingPulls.shift();
 		if (pendingPull) {
 			pendingPull.resolve(result);
@@ -2293,6 +2329,11 @@ export const colorAlphaMergerWorkerCode = () => {
 	};
 };
 
+type TimestampCorrection = {
+	position: number;
+	timestamp: number;
+};
+
 /**
  * A low-level audio packet decoder with a simple push/pull API. Encoded audio packets ({@link EncodedPacket} instances)
  * are pushed in, and decoded audio samples ({@link AudioSample} instances) are pulled out.
@@ -2338,11 +2379,6 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 	// inaccurate) packet timestamps.
 	/** @internal */
 	_currentTimestamp: number | null = null;
-	// Chromium does not respect negative packet timestamps, so we must do the fixin' ourselves
-	/** @internal */
-	_expectedFirstTimestamp: number | null = null;
-	/** @internal */
-	_timestampOffset = 0;
 	// Index of the packet, since the last flush, whose timestamp the first decoded audio sample has
 	/** @internal */
 	_referencePacketIndex = 0;
@@ -2352,6 +2388,24 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 	_inputTimestampShift = 0;
 	/** @internal */
 	_opusPreSkip = 0;
+
+	// Decoders may not carry packet timestamps over to their output, so the timeline is built on the input side from
+	// bitstream durations, and corrections to it are applied to the output once it reaches their position. We do what
+	// we gotta do!
+	/** @internal */
+	_previousPacketData: Uint8Array | null = null;
+	/** @internal */
+	_inputPosition = 0;
+	/** @internal */
+	_inputTimestamp: number | null = null;
+	/** @internal */
+	_timestampCorrections: TimestampCorrection[] = [];
+	/** @internal */
+	_currentTimestampCorrection: TimestampCorrection | null = null;
+	/** @internal */
+	_outputPosition = 0;
+	/** @internal */
+	_outputEndFrame: number | null = null;
 
 	constructor(options: AudioPacketDecoderOptions = {}) {
 		if (!options || typeof options !== 'object') {
@@ -2381,7 +2435,6 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 		// A Vorbis decoder outputs nada for the first packet it receives
 		this._referencePacketIndex = codec === 'vorbis' ? 1 : 0;
 
-		// WebCodecs impls discards the preskip (correct) but doesn't advance the timestamp (incorrect)
 		this._opusPreSkip = codec === 'opus' && config.description
 			? parseOpusIdentificationHeader(toUint8Array(config.description)).preSkip / OPUS_SAMPLE_RATE
 			: 0;
@@ -2659,40 +2712,61 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 			const preciseTimestamp = this._currentTimestamp;
 			this._currentTimestamp += preciseDuration;
 
-			this._emitSample(new AudioSample({
+			this._emitAudioSample(new AudioSample({
 				format: outputSampleFormat,
 				data: outputBuffer,
 				numberOfChannels,
 				sampleRate,
 				numberOfFrames,
-				timestamp: roundToDivisor(preciseTimestamp, sampleRate),
+				timestamp: preciseTimestamp,
 				_doNotCopy: true,
-			}));
-		} else if (this._customDecoder) {
-			this._customDecoderQueueSize++;
-			void this._customDecoderCallSerializer
-				.call(() => this._customDecoder!.decode(packet))
-				.catch(error => this._handleError(error))
-				.finally(() => {
-					this._customDecoderQueueSize--;
-					this._handleDequeue();
-				});
+			}), preciseTimestamp);
 		} else {
-			assert(this._decoder);
+			const duration = getAudioPacketDuration(
+				this._codec,
+				this._decoderConfig,
+				packet.data,
+				this._previousPacketData,
+			);
+			this._previousPacketData = packet.data;
+
+			if (this._packetsSinceFlush >= this._referencePacketIndex && duration > 0) {
+				if (this._inputTimestamp === null || Math.abs(packet.timestamp - this._inputTimestamp) >= duration) {
+					// We need to sync with the packet timestamp again
+					this._timestampCorrections.push({
+						position: this._inputPosition,
+						timestamp: packet.timestamp,
+					});
+					this._inputTimestamp = packet.timestamp;
+				}
+
+				this._inputTimestamp += duration;
+				this._inputPosition += duration;
+			}
 
 			if (this._packetsSinceFlush === 0) {
 				this._inputTimestampShift = -packet.timestamp;
 			}
-			if (this._packetsSinceFlush === this._referencePacketIndex) {
-				this._expectedFirstTimestamp = packet.timestamp;
-			}
 			this._packetsSinceFlush++;
 
-			// Some decoders mishandle negative or otherwise unusual timestamps, so we always feed them a stream that
-			// starts at zero. Their output gets rebased onto expectedFirstTimestamp anyway.
-			// See https://github.com/Vanilagy/mediabunny/issues/653
-			const shiftedPacket = packet.clone({ timestamp: packet.timestamp + this._inputTimestampShift });
-			this._decoder.decode(shiftedPacket.toEncodedAudioChunk());
+			if (this._customDecoder) {
+				this._customDecoderQueueSize++;
+				void this._customDecoderCallSerializer
+					.call(() => this._customDecoder!.decode(packet))
+					.catch(error => this._handleError(error))
+					.finally(() => {
+						this._customDecoderQueueSize--;
+						this._handleDequeue();
+					});
+			} else {
+				assert(this._decoder);
+
+				// Some decoders mishandle negative or otherwise unusual timestamps, so we always feed them a stream
+				// that starts at zero. Their output timestamps get ignored anyway.
+				// See https://github.com/Vanilagy/mediabunny/issues/653
+				const shiftedPacket = packet.clone({ timestamp: packet.timestamp + this._inputTimestampShift });
+				this._decoder.decode(shiftedPacket.toEncodedAudioChunk());
+			}
 		}
 	}
 
@@ -2706,10 +2780,15 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 		}
 
 		this._currentTimestamp = null;
-		this._expectedFirstTimestamp = null;
 		this._packetsSinceFlush = 0;
 		this._inputTimestampShift = 0;
-		this._timestampOffset = 0;
+		this._previousPacketData = null;
+		this._inputPosition = 0;
+		this._inputTimestamp = null;
+		this._timestampCorrections.length = 0;
+		this._currentTimestampCorrection = null;
+		this._outputPosition = 0;
+		this._outputEndFrame = null;
 	}
 
 	/** @internal */
@@ -2721,30 +2800,86 @@ export class AudioPacketDecoder extends PacketDecoder<AudioSample> {
 			return;
 		}
 
-		let sampleTimestamp = sample.timestamp;
+		// The decoder trims the pre-skip off its output, so the output starts that far into the input
+		const position = this._outputPosition + this._opusPreSkip;
+		this._outputPosition += sample.duration;
 
-		if (this._expectedFirstTimestamp !== null && this._currentTimestamp === null) {
-			this._timestampOffset = this._expectedFirstTimestamp + this._opusPreSkip - sampleTimestamp;
-		}
-
-		sampleTimestamp += this._timestampOffset;
-
-		if (
-			this._currentTimestamp === null
-			|| Math.abs(sampleTimestamp - this._currentTimestamp) >= sample.duration
+		// Apply the corrections this sample has reached, rounded to the nearest sample boundary
+		while (
+			this._timestampCorrections.length > 0
+			&& this._timestampCorrections[0]!.position < position + sample.duration / 2
 		) {
-			// We need to sync with the sample timestamp again
-			this._currentTimestamp = sampleTimestamp;
+			this._currentTimestampCorrection = this._timestampCorrections.shift()!;
 		}
+		assert(this._currentTimestampCorrection);
 
-		const preciseTimestamp = this._currentTimestamp;
-		this._currentTimestamp += sample.duration;
+		const correction = this._currentTimestampCorrection;
+		this._emitAudioSample(sample, correction.timestamp + position - correction.position);
+	}
 
-		// Round the timestamp to the sample rate
-		const sampleRate = this._decoderConfig.sampleRate;
-		sample.setTimestamp(Math.round(preciseTimestamp * sampleRate) / sampleRate);
+	/** @internal */
+	_emitAudioSample(sample: AudioSample, preciseTimestamp: number) {
+		// Keep the output contiguous like the encoder does, by filling gaps with silence and trimming overlaps. It's
+		// all in whole frames, since summing up durations in seconds would drift at large timestamps.
+		let startFrame = Math.round(sample.sampleRate * preciseTimestamp);
 
+		if (this._outputEndFrame !== null) {
+			const frameDifference = startFrame - this._outputEndFrame;
+
+			if (frameDifference > 0) {
+				if (!this._released) {
+					this._emit(this._generateSilence(
+						sample.format,
+						sample.numberOfChannels,
+						sample.sampleRate,
+						this._outputEndFrame,
+						frameDifference,
+					));
+				}
+			} else if (frameDifference < 0) {
+				if (-frameDifference >= sample.numberOfFrames) {
+					// Nothing left
+					sample.close();
+					return;
+				}
+
+				const trimmedSample = sample.trim(-frameDifference);
+				sample.close();
+				sample = trimmedSample;
+				startFrame = this._outputEndFrame;
+			}
+		}
+		this._outputEndFrame = startFrame + sample.numberOfFrames;
+
+		sample.setTimestamp(startFrame / sample.sampleRate);
 		this._emitSample(sample);
+	}
+
+	/** @internal */
+	* _generateSilence(
+		format: AudioSampleFormat,
+		numberOfChannels: number,
+		sampleRate: number,
+		startFrame: number,
+		frameCount: number,
+	) {
+		for (let frame = 0; frame < frameCount; frame += MAX_SILENCE_SAMPLE_FRAMES) {
+			const chunkFrameCount = Math.min(frameCount - frame, MAX_SILENCE_SAMPLE_FRAMES);
+			const data = new Uint8Array(getBytesPerSample(format) * numberOfChannels * chunkFrameCount);
+			if (format === 'u8' || format === 'u8-planar') {
+				data.fill(2 ** 7); // Fill it with the silent value
+			}
+
+			yield new AudioSample({
+				data,
+				_doNotCopy: true,
+				format,
+				sampleRate,
+				numberOfChannels,
+				numberOfFrames: chunkFrameCount,
+				timestamp: (startFrame + frame) / sampleRate,
+			});
+		}
 	}
 
 	/** @internal */

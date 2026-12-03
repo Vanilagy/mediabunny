@@ -114,6 +114,7 @@ import {
 	audioSampleToInterleavedFormat,
 	CropRectangle,
 	getBytesPerSample,
+	MAX_SILENCE_SAMPLE_FRAMES,
 	toInterleavedAudioFormat,
 	validateCropRectangle,
 	VideoSample,
@@ -3294,10 +3295,8 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 			}
 		}
 
-		// Handle padding of gaps with silence to avoid audio drift over time, like in
+		// Pad gaps with silence and trim overlaps to avoid audio drift over time, like in
 		// https://github.com/Vanilagy/mediabunny/issues/176
-		// TODO An open question is how encoders deal with the first AudioData having a non-zero timestamp, and with
-		// AudioDatas that have an overlapping timestamp range.
 		{
 			const startSampleIndex = Math.round(audioSample.sampleRate * audioSample.timestamp);
 			const endSampleIndex = Math.round(audioSample.sampleRate * (audioSample.timestamp + audioSample.duration));
@@ -3308,17 +3307,16 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 				const sampleDiff = startSampleIndex - this._lastEndSampleIndex;
 
 				if (sampleDiff >= 64) {
-					// The gap is big enough, let's add correction samples, at most a second each so long gaps
-					// don't need huge allocations
+					// The gap is big enough, let's add correction samples
 					const bytesPerFrame = getBytesPerSample(audioSample.format) * audioSample.numberOfChannels;
-					const silence = new Uint8Array(bytesPerFrame * Math.min(sampleDiff, audioSample.sampleRate));
+					const silence = new Uint8Array(bytesPerFrame * Math.min(sampleDiff, MAX_SILENCE_SAMPLE_FRAMES));
 					if (audioSample.format === 'u8' || audioSample.format === 'u8-planar') {
 						silence.fill(2 ** 7); // Fill it with the silent value
 					}
 
 					let remainingFrames = sampleDiff;
 					while (remainingFrames > 0) {
-						const frameCount = Math.min(remainingFrames, audioSample.sampleRate);
+						const frameCount = Math.min(remainingFrames, MAX_SILENCE_SAMPLE_FRAMES);
 						const fillSample = new AudioSample({
 							data: silence.subarray(0, bytesPerFrame * frameCount),
 							_doNotCopy: true,
@@ -3340,6 +3338,22 @@ export class AudioSampleEncoder extends SampleEncoder<AudioSample> {
 
 						remainingFrames -= frameCount;
 					}
+				} else if (sampleDiff <= -64) {
+					// The sample reaches back into audio we've already encoded, so cut off the overlapping part
+					const overlapFrames = -sampleDiff;
+					if (overlapFrames >= audioSample.numberOfFrames) {
+						// Nothing left
+						return;
+					}
+
+					const trimmedSample = audioSample.trim(overlapFrames);
+					try {
+						await this._encode(trimmedSample); // Recursive call, now without an overlap
+					} finally {
+						trimmedSample.close();
+					}
+
+					return;
 				}
 
 				this._lastEndSampleIndex += audioSample.numberOfFrames;

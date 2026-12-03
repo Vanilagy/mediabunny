@@ -3360,6 +3360,8 @@ export class AudioSample implements Disposable {
 	}
 }
 
+export const MAX_SILENCE_SAMPLE_FRAMES = 2048;
+
 export const getBytesPerSample = (format: AudioSampleFormat): number => {
 	switch (format) {
 		case 'u8':

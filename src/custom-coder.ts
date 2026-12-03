@@ -67,7 +67,8 @@ export abstract class CustomAudioDecoder {
 	readonly config!: ExtendedAudioDecoderConfig;
 	/**
 	 * The callback to call when a decoded AudioSample is available. Samples must be passed in presentation order, which
-	 * starts over after every call to `flush()`.
+	 * starts over after every call to `flush()`. They must hold exactly the decoded audio, excluding any samples the
+	 * codec trims. Their timestamps are ignored, since Mediabunny derives them from the packet timestamps.
 	 */
 	readonly onSample!: (sample: AudioSample) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
