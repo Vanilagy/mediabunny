@@ -802,3 +802,38 @@ const expectBytes = (slice: FileSlice | null, expected: Uint8Array) => {
 	expect(slice).not.toBeNull();
 	expect(Buffer.from(readBytes(slice!, slice!.length)).equals(Buffer.from(expected))).toBe(true);
 };
+
+test('UrlSource cancels active response stream readers on disposal', async () => {
+	const { promise: pullStarted, resolve: onPullStarted } = promiseWithResolvers();
+	let streamCanceled = false;
+
+	const source = new UrlSource('https://example.test/video.bin', {
+		fetchFn: async () => {
+			const body = new ReadableStream<Uint8Array>({
+				pull() {
+					onPullStarted();
+					return new Promise(() => {});
+				},
+				cancel() {
+					streamCanceled = true;
+				},
+			});
+
+			return new Response(body, {
+				status: 206,
+				headers: {
+					'Content-Range': 'bytes 0-99/100',
+				},
+			});
+		},
+	});
+
+	const ref = source.ref();
+	const readPromise = Promise.resolve(source._read(0, 16, 0, 16)).catch(() => {});
+
+	await pullStarted;
+	ref.free();
+	await readPromise;
+
+	await vi.waitFor(() => expect(streamCanceled).toBe(true));
+});
