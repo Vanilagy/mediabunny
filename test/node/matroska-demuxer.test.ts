@@ -345,6 +345,32 @@ test('Attached file with an empty FileUID', async () => {
 	expect((await input.getMetadataTags()).images).toHaveLength(1);
 });
 
+test('ProRes track with uppercase or padded FourCC in CodecPrivate', async () => {
+	using input = new Input({
+		source: new BufferSource(matroska(
+			info(),
+			tracks(element(
+				EBMLId.TrackEntry,
+				uintElement(EBMLId.TrackNumber, 1),
+				uintElement(EBMLId.TrackType, 1),
+				element(EBMLId.CodecID, ascii('V_PRORES')),
+				element(EBMLId.CodecPrivate, ascii(' APCH ')),
+				element(
+					EBMLId.Video,
+					uintElement(EBMLId.PixelWidth, 16),
+					uintElement(EBMLId.PixelHeight, 16),
+				),
+			)),
+			cluster(0, simpleBlock(1, 0, 0x80)),
+		)),
+		formats: ALL_FORMATS,
+	});
+
+	const track = (await input.getPrimaryVideoTrack())!;
+	expect(await track.getCodec()).toBe('prores');
+	expect((await track.getDecoderConfig())?.codec).toBe('apch');
+});
+
 test('Default duration of the last block', async () => {
 	using input = new Input({
 		source: new BufferSource(matroska(
