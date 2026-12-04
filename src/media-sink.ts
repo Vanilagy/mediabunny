@@ -711,7 +711,8 @@ export abstract class BaseMediaSampleSink<
 		let { promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers();
 		let decoderIsFlushed = false;
 		let terminated = false;
-		const { promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers();
+		let stopWaiting: (() => void) | null = null;
+		const onTerminated = () => stopWaiting?.();
 		let decoder: DecoderWrapper<MediaSample> | null = null;
 
 		// This stores errors that are "out of band" in the sense that they didn't occur in the normal flow of this
@@ -856,10 +857,19 @@ export abstract class BaseMediaSampleSink<
 
 			try {
 				while (true) {
-					// The timestamps may take arbitrarily long to come in, so stop waiting on them once terminated
+					// The timestamps may take arbitrarily long to come in, so stop waiting on them once terminated.
+					// Use a fresh per-iteration promise rather than one shared long-lived promise to avoid retaining
+					// O(N) Promise reactions over long timestamp streams.
 					const nextTimestamp = timestampIterator.next();
 					nextTimestamp.catch(() => {}); // It may lose the race and reject later on
+					if (terminated) {
+						break;
+					}
+
+					const { promise: terminatedPromise, resolve } = promiseWithResolvers();
+					stopWaiting = resolve;
 					const result = await Promise.race([nextTimestamp, terminatedPromise]);
+					stopWaiting = null;
 					if (!result || result.done) {
 						break;
 					}
