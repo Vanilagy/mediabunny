@@ -904,7 +904,10 @@ export const getAudioPreRollDuration = (codec: AudioCodec, decoderConfig: AudioD
 				throw new Error('Invalid AAC sampling frequency index.');
 			}
 
-			return audioSpecificConfig.frameLength / audioSpecificConfig.coreSampleRate;
+			// SBR carries decoder state further back than the AAC core's single-frame overlap,
+			// so HE-AAC needs 3 frames of pre-roll to converge on seek.
+			const frameCount = audioSpecificConfig.sbrPresent ? 3 : 1;
+			return frameCount * audioSpecificConfig.frameLength / audioSpecificConfig.coreSampleRate;
 		}
 
 		case 'opus': {
