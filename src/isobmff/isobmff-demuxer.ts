@@ -105,6 +105,7 @@ import {
 	readEsDescriptor,
 	readMetadataStringShort,
 } from './isobmff-reader';
+import { isLegacyQuickTime } from './legacy-quicktime';
 import {
 	FileSlice,
 	readBytes,
@@ -425,6 +426,8 @@ export class IsobmffDemuxer extends Demuxer {
 				if ((boxInfo.name === 'ftyp' || boxInfo.name === 'styp') && slice.remainingLength >= 4) {
 					const majorBrand = readAscii(slice, 4);
 					this.isQuickTime = majorBrand === 'qt  ';
+				} else if ((boxInfo.name === 'wide' || boxInfo.name === 'mdat') && startPos === 0) {
+					this.isQuickTime = await isLegacyQuickTime(this.reader);
 				} else if (boxInfo.name === 'moov') {
 					// Found moov, load it
 
