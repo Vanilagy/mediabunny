@@ -331,15 +331,16 @@ await videoTrack.getPixelAspectRatio(); // => { num: number, den: number }
 
 To determine a video track's frame rate (FPS), compute its [frame rate metrics](#frame-rate-metrics).
 
-You can retrieve the track's decoder configuration, which is a `VideoDecoderConfig` from the WebCodecs API for usage within `VideoDecoder`:
+You can retrieve the track's decoder configuration, which is compatible with both Mediabunny's own `VideoPacketDecoder` and WebCodecs's native `VideoDecoder`:
 ```ts
-await videoTrack.getDecoderConfig(); // => VideoDecoderConfig | null
+await videoTrack.getDecoderConfig(); // => ExtendedVideoDecoderConfig | null
 ```
 This method can resolve to `null` if the track's codec isn't known.
 
 For example, here's the decoder configuration for a 1080p version of Big Buck Bunny:
 ```ts
 {
+	type: 'video',
 	codec: 'avc1.4d4029',
 	codedWidth: 1920,
 	codedHeight: 1080,
@@ -349,6 +350,8 @@ For example, here's the decoder configuration for a 1080p version of Big Buck Bu
 		68, 252, 184, 3, 80, 16, 16, 27, 108, 43, 94, 247, 192, 64, 1, 0,
 		4, 40, 222, 9, 200,
 	]),
+	rotation: 0,
+	flip: false,
 }
 ```
 
@@ -392,15 +395,16 @@ await audioTrack.getNumberOfChannels(); // => number
 await audioTrack.getSampleRate(); // => number
 ```
 
-You can retrieve the track's decoder configuration, which is an `AudioDecoderConfig` from the WebCodecs API for usage within `AudioDecoder`:
+You can retrieve the track's decoder configuration, which is compatible with both Mediabunny's own `AudioPacketDecoder` and WebCodecs's native `AudioDecoder`:
 ```ts
-await audioTrack.getDecoderConfig(); // => AudioDecoderConfig | null
+await audioTrack.getDecoderConfig(); // => ExtendedAudioDecoderConfig | null
 ```
 This method can resolve to `null` if the track's codec isn't known.
 
 For example, here's the decoder configuration for an AAC audio track:
 ```ts
 {
+	type: 'audio',
 	codec: 'mp4a.40.2',
 	numberOfChannels: 2,
 	sampleRate: 44100,

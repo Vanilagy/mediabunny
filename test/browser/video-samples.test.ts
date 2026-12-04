@@ -624,6 +624,30 @@ test('encodeOptions', async () => {
 	// It can be set via the constructor
 	using b = new VideoSample(canvas, { timestamp: 0, encodeOptions: { keyFrame: true } });
 	expect(b.encodeOptions).toEqual({ keyFrame: true });
+
+	// The codec-specific options are accepted within their ranges
+	b.setEncodeOptions({
+		avc: { quantizer: 51 },
+		hevc: { quantizer: 0 },
+		vp9: { quantizer: 255 },
+		av1: { quantizer: null },
+	});
+
+	// Invalid options are rejected, in the constructor as well as the setter
+	const expectInvalid = (encodeOptions: unknown, message: string) => {
+		expect(() => new VideoSample(canvas, {
+			timestamp: 0,
+			encodeOptions: encodeOptions as VideoEncoderEncodeOptions,
+		})).toThrow(message);
+		expect(() => b.setEncodeOptions(encodeOptions as VideoEncoderEncodeOptions)).toThrow(message);
+	};
+	expectInvalid(5, 'must be an object.');
+	expectInvalid({ keyFrame: 'yes' }, 'keyFrame, when provided, must be a boolean.');
+	expectInvalid({ avc: 5 }, 'avc, when provided, must be an object.');
+	expectInvalid({ avc: { quantizer: 52 } }, 'avc.quantizer, when provided, must be an integer between 0 and 51.');
+	expectInvalid({ hevc: { quantizer: -1 } }, 'hevc.quantizer, when provided, must be an integer between 0 and 51.');
+	expectInvalid({ vp9: { quantizer: 1.5 } }, 'vp9.quantizer, when provided, must be an integer between 0 and 255.');
+	expectInvalid({ av1: { quantizer: 256 } }, 'av1.quantizer, when provided, must be an integer between 0 and 255.');
 });
 
 test('encodeOptions, key frame forcing', async () => {

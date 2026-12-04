@@ -6,7 +6,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { AudioCodec, AVC_LEVEL_TABLE, DtsFourCc, VideoCodec, VP9_LEVEL_TABLE } from './codec';
+import {
+	AudioCodec,
+	AVC_LEVEL_TABLE,
+	DtsFourCc,
+	OPUS_SAMPLE_RATE,
+	parsePcmCodec,
+	VideoCodec,
+	VP9_LEVEL_TABLE,
+} from './codec';
 import {
 	assert,
 	assertNever,
@@ -32,9 +40,21 @@ import { Logging } from './logging';
 import { PacketType } from './packet';
 import { MetadataTags } from './metadata';
 import { AC3_SAMPLE_RATES, EAC3_REDUCED_SAMPLE_RATES } from '../shared/ac3-misc';
+import { aacFrequencyTable, parseAacAudioSpecificConfig } from '../shared/aac-misc';
 import { Bitstream } from '../shared/bitstream';
+import { MP3_FRAME_HEADER_SIZE, readMp3FrameHeader } from '../shared/mp3-misc';
 import { TRUEHD_MAJOR_SYNC_WORD } from '../shared/truehd-misc';
 import { VERSIONED_NAME } from './version';
+import { MIN_ADTS_FRAME_HEADER_SIZE } from './adts/adts-reader';
+import {
+	getBlockSizeOrUncommon,
+	getSampleRateOrUncommon,
+	readBlockSize,
+	readCodedNumber,
+	readSampleRate,
+} from './flac/flac-misc';
+import { extractSampleMetadata, OggCodecInfo } from './ogg/ogg-misc';
+import { FileSlice } from './reader';
 
 // References for AVC/HEVC code:
 // ISO 14496-15
@@ -2764,6 +2784,248 @@ export const determineAudioPacketType = (codec: AudioCodec, packetData: Uint8Arr
 		return syncWord === TRUEHD_MAJOR_SYNC_WORD ? 'key' : 'delta';
 	} else {
 		return 'key';
+	}
+};
+
+/** Returns the duration of an audio packet in seconds, read from the bitstream. */
+export const getAudioPacketDuration = (
+	codec: AudioCodec,
+	decoderConfig: AudioDecoderConfig,
+	packetData: Uint8Array,
+	previousPacketData: Uint8Array | null,
+) => {
+	const { sampleRate, numberOfChannels } = decoderConfig;
+
+	if (packetData.length === 0) {
+		return 0;
+	}
+
+	switch (codec) {
+		case 'aac': {
+			if (decoderConfig.description) {
+				const audioSpecificConfig = parseAacAudioSpecificConfig(toUint8Array(decoderConfig.description));
+				if (audioSpecificConfig.coreSampleRate === null) {
+					throw new Error('Invalid AAC sampling frequency index.');
+				}
+
+				return audioSpecificConfig.frameLength / audioSpecificConfig.coreSampleRate;
+			}
+
+			// Without a description, packets are ADTS frames
+			if (
+				packetData.length < MIN_ADTS_FRAME_HEADER_SIZE
+				|| packetData[0] !== 0xff
+				|| packetData[1]! >> 4 !== 0xf
+			) {
+				throw new Error('Invalid ADTS frame header.');
+			}
+
+			const coreSampleRate = aacFrequencyTable[(packetData[2]! >> 2) & 0b1111];
+			if (coreSampleRate === undefined) {
+				throw new Error('Invalid AAC sampling frequency index.');
+			}
+
+			const rawDataBlockCount = (packetData[6]! & 0b11) + 1;
+			return 1024 * rawDataBlockCount / coreSampleRate;
+		}
+
+		case 'opus': {
+			return parseOpusTocByte(packetData).durationInSamples / OPUS_SAMPLE_RATE;
+		}
+
+		case 'mp3': {
+			if (packetData.length < MP3_FRAME_HEADER_SIZE) {
+				throw new Error('Invalid MP3 frame header.');
+			}
+
+			const word = toDataView(packetData).getUint32(0);
+			const { header } = readMp3FrameHeader(word, null);
+			if (!header) {
+				throw new Error('Invalid MP3 frame header.');
+			}
+
+			return header.audioSamplesInFrame / header.sampleRate;
+		}
+
+		case 'vorbis': {
+			assert(decoderConfig.description);
+
+			// The description holds the three Vorbis headers in Xiph lacing, with only the first two lengths laced
+			const description = toUint8Array(decoderConfig.description);
+			let pos = 1;
+			const headerLengths: number[] = [];
+			for (let i = 0; i < 2; i++) {
+				let length = 0;
+				while (true) {
+					const lacingValue = description[pos++]!;
+					length += lacingValue;
+
+					if (lacingValue < 255) {
+						break;
+					}
+				}
+
+				headerLengths.push(length);
+			}
+
+			const vorbisSampleRate = toDataView(description).getUint32(pos + 12, true);
+			const blockSizeByte = description[pos + 28]!;
+			const setupHeader = description.subarray(pos + headerLengths[0]! + headerLengths[1]!);
+			const codecInfo: OggCodecInfo = {
+				codec: 'vorbis',
+				vorbisInfo: {
+					blocksizes: [
+						1 << (blockSizeByte & 0xf),
+						1 << (blockSizeByte >> 4),
+					],
+					modeBlockflags: parseModesFromVorbisSetupPacket(setupHeader).modeBlockflags,
+				},
+				opusInfo: null,
+			};
+
+			const previousBlockSize = previousPacketData
+				? extractSampleMetadata(previousPacketData, codecInfo, null).vorbisBlockSize
+				: null;
+
+			const { durationInSamples } = extractSampleMetadata(packetData, codecInfo, previousBlockSize);
+			return durationInSamples / vorbisSampleRate;
+		}
+
+		case 'flac': {
+			if (packetData.length < 4 || ((packetData[0]! << 8) | packetData[1]!) >> 1 !== 0b111111111111100) {
+				throw new Error('Invalid FLAC frame header.');
+			}
+
+			const blockSizeOrUncommon = getBlockSizeOrUncommon(packetData[2]! >> 4);
+			if (blockSizeOrUncommon === null) {
+				throw new Error('Invalid FLAC block size.');
+			}
+
+			// The description is 'fLaC' followed by the STREAMINFO block
+			assert(decoderConfig.description);
+			const description = toUint8Array(decoderConfig.description);
+			const streamInfoSampleRate = (description[18]! << 12) | (description[19]! << 4) | (description[20]! >> 4);
+
+			const sampleRateOrUncommon = getSampleRateOrUncommon(packetData[2]! & 0b1111, streamInfoSampleRate);
+			if (sampleRateOrUncommon === null) {
+				throw new Error('Invalid FLAC sample rate.');
+			}
+
+			const slice = FileSlice.tempFromBytes(packetData);
+			slice.skip(4);
+			readCodedNumber(slice);
+			const blockSize = readBlockSize(slice, blockSizeOrUncommon);
+			const flacSampleRate = readSampleRate(slice, sampleRateOrUncommon);
+			if (!flacSampleRate) {
+				throw new Error('Invalid FLAC sample rate.');
+			}
+
+			return blockSize / flacSampleRate;
+		}
+
+		case 'ac3': {
+			let duration = 0;
+			let offset = 0;
+
+			while (offset < packetData.length) {
+				if (offset + 5 > packetData.length || packetData[offset] !== 0x0b || packetData[offset + 1] !== 0x77) {
+					throw new Error('Invalid AC-3 syncframe.');
+				}
+
+				const fscod = packetData[offset + 4]! >> 6;
+				const frmsizecod = packetData[offset + 4]! & 0b111111;
+				if (fscod === 3 || 3 * frmsizecod >= AC3_FRAME_SIZES.length) {
+					throw new Error('Invalid AC-3 syncframe.');
+				}
+
+				duration += AC3_SAMPLES_PER_FRAME / AC3_SAMPLE_RATES[fscod]!;
+				offset += AC3_FRAME_SIZES[3 * frmsizecod + fscod]!;
+			}
+
+			return duration;
+		}
+
+		case 'eac3': {
+			const frames = splitEac3AudioFrames(packetData);
+			if (!frames) {
+				throw new Error('Invalid E-AC-3 syncframes.');
+			}
+
+			const fscod = packetData[4]! >> 6;
+			const eac3SampleRate = fscod === 3
+				? EAC3_REDUCED_SAMPLE_RATES[(packetData[4]! >> 4) & 0b11]
+				: AC3_SAMPLE_RATES[fscod];
+			if (eac3SampleRate === undefined) {
+				throw new Error('Invalid E-AC-3 sample rate.');
+			}
+
+			const blockCount = frames.reduce((sum, frame) => sum + frame.blockCount, 0);
+			return 256 * blockCount / eac3SampleRate;
+		}
+
+		case 'dts': {
+			if (packetData.length >= 9 && toDataView(packetData).getUint32(0) === DTS_CORE_SYNC_WORD) {
+				// Read the fields directly, since the full core header parse rejects termination frames
+				const pcmBlockCount = (((packetData[4]! & 0b1) << 6) | (packetData[5]! >> 2)) + 1;
+				const coreSampleRate = DTS_CORE_SAMPLE_RATES[(packetData[8]! >> 2) & 0b1111]!;
+				if (coreSampleRate === 0) {
+					throw new Error('Invalid DTS sample rate.');
+				}
+
+				return DTS_PCM_BLOCK_SAMPLES * pcmBlockCount / coreSampleRate;
+			}
+
+			const frameInfo = parseDtsFrame(packetData);
+			if (!frameInfo) {
+				throw new Error('Invalid DTS frame.');
+			}
+
+			return frameInfo.sampleCount / frameInfo.sampleRate;
+		}
+
+		case 'truehd': {
+			// Each access unit spans 40 samples at 48 or 44.1 kHz, and proportionally more at multiples of those
+			const baseSampleRate = sampleRate % 44100 === 0 ? 44100 : 48000;
+
+			let duration = 0;
+			let offset = 0;
+
+			while (offset < packetData.length) {
+				const accessUnitLength = offset + 2 <= packetData.length
+					? 2 * (((packetData[offset]! & 0b1111) << 8) | packetData[offset + 1]!)
+					: 0;
+				if (accessUnitLength < 4 || offset + accessUnitLength > packetData.length) {
+					throw new Error('Invalid TrueHD access unit.');
+				}
+
+				duration += 40 / baseSampleRate;
+				offset += accessUnitLength;
+			}
+
+			return duration;
+		}
+
+		case 'pcm-s16':
+		case 'pcm-s16be':
+		case 'pcm-s24':
+		case 'pcm-s24be':
+		case 'pcm-s32':
+		case 'pcm-s32be':
+		case 'pcm-f32':
+		case 'pcm-f32be':
+		case 'pcm-f64':
+		case 'pcm-f64be':
+		case 'pcm-u8':
+		case 'pcm-s8':
+		case 'ulaw':
+		case 'alaw': {
+			return Math.floor(packetData.length / (parsePcmCodec(codec).sampleSize * numberOfChannels)) / sampleRate;
+		}
+
+		default: {
+			assertNever(codec);
+			assert(false);
+		}
 	}
 };
 

@@ -7,10 +7,15 @@
  */
 
 import { AudioCodec, VideoCodec } from './codec';
-import { canDecodeAudioMemo, canDecodeVideoMemo } from './decode';
+import {
+	canDecodeAudioMemo,
+	canDecodeVideoMemo,
+	ExtendedAudioDecoderConfig,
+	ExtendedVideoDecoderConfig,
+} from './decode';
 import { canEncodeAudioMemo, canEncodeVideoMemo } from './encode';
 import { Logging } from './logging';
-import { MaybePromise } from './misc';
+import { MaybePromise, removeItem } from './misc';
 import { EncodedPacket } from './packet';
 import { AudioSample, VideoSample } from './sample';
 
@@ -24,15 +29,18 @@ export abstract class CustomVideoDecoder {
 	/** The input video's codec. */
 	readonly codec!: VideoCodec;
 	/** The input video's decoder config. */
-	readonly config!: VideoDecoderConfig;
-	/** The callback to call when a decoded VideoSample is available. */
+	readonly config!: ExtendedVideoDecoderConfig;
+	/**
+	 * The callback to call when a decoded VideoSample is available. Samples must be passed in presentation order, which
+	 * starts over after every call to `flush()`.
+	 */
 	readonly onSample!: (sample: VideoSample) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;
 
 	/** Returns true if and only if the decoder can decode the given codec configuration. */
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
-	static supports(codec: VideoCodec, config: VideoDecoderConfig): boolean {
+	static supports(codec: VideoCodec, config: ExtendedVideoDecoderConfig): boolean {
 		return false;
 	}
 
@@ -56,15 +64,19 @@ export abstract class CustomAudioDecoder {
 	/** The input audio's codec. */
 	readonly codec!: AudioCodec;
 	/** The input audio's decoder config. */
-	readonly config!: AudioDecoderConfig;
-	/** The callback to call when a decoded AudioSample is available. */
+	readonly config!: ExtendedAudioDecoderConfig;
+	/**
+	 * The callback to call when a decoded AudioSample is available. Samples must be passed in presentation order, which
+	 * starts over after every call to `flush()`. They must hold exactly the decoded audio, excluding any samples the
+	 * codec trims. Their timestamps are ignored, since Mediabunny derives them from the packet timestamps.
+	 */
 	readonly onSample!: (sample: AudioSample) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;
 
 	/** Returns true if and only if the decoder can decode the given codec configuration. */
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
-	static supports(codec: AudioCodec, config: AudioDecoderConfig): boolean {
+	static supports(codec: AudioCodec, config: ExtendedAudioDecoderConfig): boolean {
 		return false;
 	}
 
@@ -89,7 +101,11 @@ export abstract class CustomVideoEncoder {
 	readonly codec!: VideoCodec;
 	/** Config for the encoder. */
 	readonly config!: VideoEncoderConfig;
-	/** The callback to call when an EncodedPacket is available. */
+	/**
+	 * The callback to call when an EncodedPacket is available. Packets must be passed in decode order, and no packet
+	 * may have a smaller timestamp than the largest timestamp of the previous GOP. Both rules start over after every
+	 * call to `flush()`.
+	 */
 	readonly onPacket!: (packet: EncodedPacket, meta?: EncodedVideoChunkMetadata) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;
@@ -121,7 +137,11 @@ export abstract class CustomAudioEncoder {
 	readonly codec!: AudioCodec;
 	/** Config for the encoder. */
 	readonly config!: AudioEncoderConfig;
-	/** The callback to call when an EncodedPacket is available. */
+	/**
+	 * The callback to call when an EncodedPacket is available. Packets must be passed in decode order, and no packet
+	 * may have a smaller timestamp than the largest timestamp of the previous GOP. Both rules start over after every
+	 * call to `flush()`.
+	 */
 	readonly onPacket!: (packet: EncodedPacket, meta?: EncodedAudioChunkMetadata) => unknown;
 	/** The callback to call to surface out-of-band errors that can't be surfaced through the main methods. */
 	readonly onError!: (error: unknown) => undefined;
@@ -209,4 +229,12 @@ export const registerEncoder = (encoder: typeof CustomVideoEncoder | typeof Cust
 	} else {
 		throw new TypeError('Encoder must be a CustomVideoEncoder or CustomAudioEncoder.');
 	}
+};
+
+// For internal use only
+export const unregisterDecoder = (decoder: typeof CustomVideoDecoder | typeof CustomAudioDecoder) => {
+	removeItem(customVideoDecoders, decoder as typeof CustomVideoDecoder);
+	removeItem(customAudioDecoders, decoder as typeof CustomAudioDecoder);
+	canDecodeVideoMemo.clear();
+	canDecodeAudioMemo.clear();
 };
