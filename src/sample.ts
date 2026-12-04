@@ -1082,6 +1082,14 @@ export class VideoSample implements Disposable {
 
 		assert(this._data !== null);
 
+		// Browsers (Chrome in this case) actually change their behavior when they encounter an *empty* color space
+		// instead of a missing one. Chrome assumes BT.601 for empty, BT.709 for missing, which is stupid. We prefer
+		// BT.709, so make empty color spaces behave like missing ones.
+		const hasColorSpace = this.colorSpace.primaries !== null
+			|| this.colorSpace.transfer !== null
+			|| this.colorSpace.matrix !== null
+			|| this.colorSpace.fullRange !== null;
+
 		if (this._data instanceof VideoSampleResource) {
 			if (this.format === null) {
 				throw new Error(
@@ -1121,7 +1129,7 @@ export class VideoSample implements Disposable {
 				codedHeight: this.codedHeight,
 				timestamp: this.microsecondTimestamp,
 				duration: this.microsecondDuration || undefined, // Drag 0 duration to undefined, glitches some codecs
-				colorSpace: this.colorSpace,
+				colorSpace: hasColorSpace ? this.colorSpace : undefined,
 				visibleRect: this.visibleRect,
 				displayWidth: this.squarePixelWidth, // Not display* since we're not passing rotation
 				displayHeight: this.squarePixelHeight,
@@ -1143,7 +1151,7 @@ export class VideoSample implements Disposable {
 				layout: this._layout,
 				timestamp: this.microsecondTimestamp,
 				duration: this.microsecondDuration || undefined,
-				colorSpace: this.colorSpace,
+				colorSpace: hasColorSpace ? this.colorSpace : undefined,
 				visibleRect: {
 					x: this.visibleRect.left,
 					y: this.visibleRect.top,
