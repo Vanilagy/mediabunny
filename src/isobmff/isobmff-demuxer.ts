@@ -1351,9 +1351,10 @@ export class IsobmffDemuxer extends Demuxer {
 							: lowercaseBoxName;
 						track.frmaCodecString = null;
 
-						if (codecName === 'avc1' || codecName === 'avc3' || codecName === 'aivx') {
+						const isAvc1 = codecName === 'avc1' || codecName === 'xalg' || codecName === 'avlg';
+						if (isAvc1 || codecName === 'avc3' || codecName === 'aivx' || codecName === 'ai13') {
 							track.info.codec = 'avc';
-							track.info.avcType = codecName === 'avc1' ? 1 : 3;
+							track.info.avcType = isAvc1 ? 1 : 3;
 						} else if (codecName === 'hvc1' || codecName === 'hev1') {
 							track.info.codec = 'hevc';
 							track.info.hevcType = codecName;
