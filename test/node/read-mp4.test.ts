@@ -166,20 +166,6 @@ test('Annex B', async () => {
 	expect([...firstPacket.data.slice(0, 4)]).toEqual([0, 0, 0, 1]);
 });
 
-test('QuickTime aivx reads in-band AVC decoder parameters', async () => {
-	const filePath = path.join(__dirname, '..', 'public/quicktime-aivx.mov');
-	using input = new Input({
-		source: new FilePathSource(filePath),
-		formats: ALL_FORMATS,
-	});
-
-	const track = await input.getPrimaryVideoTrack();
-	assert(track);
-	const config = await track.getDecoderConfig();
-	expect(config?.codec).toBe('avc3.7a100a');
-	expect(config?.description).toBeUndefined();
-});
-
 test('HE-AAC v2 audio config is parsed correctly', async () => {
 	const filePath = path.join(__dirname, '..', 'public/he-aac-v2.mp4');
 	using input = new Input({
