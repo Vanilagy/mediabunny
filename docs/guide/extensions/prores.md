@@ -57,3 +57,10 @@ import { registerProresDecoder } from '@mediabunny/prores';
 registerProresDecoder();
 ```
 That's it - Mediabunny now uses the registered ProRes decoder automatically.
+
+---
+
+By default, decoded samples are backed by a `VideoFrame` where available, which is fastest for drawing them to a canvas but limits the output to the pixel formats the browser's `VideoFrame` supports. If you mainly read the pixel data via `copyTo()` instead, disable this to always get the source's native pixel format:
+```ts
+registerProresDecoder({ preferVideoFrameBacking: false });
+```

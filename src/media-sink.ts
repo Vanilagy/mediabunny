@@ -2296,39 +2296,41 @@ export class CanvasSink {
 	}
 
 	/** @internal */
-	_videoSampleToWrappedCanvas(sample: VideoSample): WrappedCanvas {
-		const width = this._width;
-		const height = this._height;
-		let canvas = this._canvasPool[this._nextCanvasIndex];
-		let canvasIsNew = false;
+	async _videoSampleToWrappedCanvas(sample: VideoSample): Promise<WrappedCanvas> {
+		try {
+			await this._ensureInit();
 
-		if (!canvas) {
-			if (typeof document !== 'undefined') {
-				// Prefer an HTMLCanvasElement
-				canvas = document.createElement('canvas');
-				canvas.width = width;
-				canvas.height = height;
-			} else {
-				canvas = new OffscreenCanvas(width, height);
+			const width = this._width;
+			const height = this._height;
+			let canvas = this._canvasPool[this._nextCanvasIndex];
+			let canvasIsNew = false;
+
+			if (!canvas) {
+				if (typeof document !== 'undefined') {
+					// Prefer an HTMLCanvasElement
+					canvas = document.createElement('canvas');
+					canvas.width = width;
+					canvas.height = height;
+				} else {
+					canvas = new OffscreenCanvas(width, height);
+				}
+
+				if (this._canvasPool.length > 0) {
+					this._canvasPool[this._nextCanvasIndex] = canvas;
+				}
+
+				canvasIsNew = true;
 			}
 
 			if (this._canvasPool.length > 0) {
-				this._canvasPool[this._nextCanvasIndex] = canvas;
+				this._nextCanvasIndex = (this._nextCanvasIndex + 1) % this._canvasPool.length;
 			}
 
-			canvasIsNew = true;
-		}
+			const context = canvas.getContext('2d', {
+				alpha: this._alpha || isFirefox(), // Firefox has VideoFrame glitches with opaque canvases
+			}) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+			assert(context);
 
-		if (this._canvasPool.length > 0) {
-			this._nextCanvasIndex = (this._nextCanvasIndex + 1) % this._canvasPool.length;
-		}
-
-		const context = canvas.getContext('2d', {
-			alpha: this._alpha || isFirefox(), // Firefox has VideoFrame glitches with opaque canvases
-		}) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-		assert(context);
-
-		try {
 			sample._drawWithFitAndMipmapping(canvas, context, {
 				fit: this._fit,
 				rotation: this._rotation,
@@ -2372,9 +2374,8 @@ export class CanvasSink {
 	 * @param endTimestamp - The timestamp in seconds at which to stop yielding canvases (exclusive).
 	 * @param options - Options used for the underlying packet retrieval.
 	 */
-	async* canvases(startTimestamp?: number, endTimestamp?: number, options?: PacketRetrievalOptions) {
-		await this._ensureInit();
-		yield* mapAsyncGenerator(
+	canvases(startTimestamp?: number, endTimestamp?: number, options?: PacketRetrievalOptions) {
+		return mapAsyncGenerator(
 			this._videoSampleSink.samples(startTimestamp, endTimestamp, options),
 			sample => this._videoSampleToWrappedCanvas(sample),
 		);
@@ -2392,9 +2393,8 @@ export class CanvasSink {
 	 * @param timestamps - An iterable or async iterable of timestamps in seconds.
 	 * @param options - Options used for the underlying packet retrieval.
 	 */
-	async* canvasesAtTimestamps(timestamps: AnyIterable<number>, options?: PacketRetrievalOptions) {
-		await this._ensureInit();
-		yield* mapAsyncGenerator(
+	canvasesAtTimestamps(timestamps: AnyIterable<number>, options?: PacketRetrievalOptions) {
+		return mapAsyncGenerator(
 			this._videoSampleSink.samplesAtTimestamps(timestamps, options),
 			sample => sample && this._videoSampleToWrappedCanvas(sample),
 		);

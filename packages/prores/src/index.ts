@@ -29,6 +29,7 @@ class ProresDecoder extends CustomVideoDecoder {
 	private decoder: Decoder | null = null;
 	private framePool: Frame[] = [];
 	private lastDecodePromise = Promise.resolve();
+	private useVideoFrames = preferVideoFrameBacking && typeof VideoFrame !== 'undefined';
 
 	// eslint-disable-next-line @typescript-eslint/no-unused-vars
 	static override supports(codec: VideoCodec, config: VideoDecoderConfig): boolean {
@@ -64,7 +65,7 @@ class ProresDecoder extends CustomVideoDecoder {
 	}
 
 	async init() {
-		if (typeof VideoFrame !== 'undefined') {
+		if (this.useVideoFrames) {
 			// Not all VideoFrame implementations support all pixel formats, therefore let's determine the supported set
 			ProresDecoder._supportedVideoFrameFormats ??= ProresDecoder._determineSupportedVideoFrameFormats();
 		}
@@ -72,7 +73,7 @@ class ProresDecoder extends CustomVideoDecoder {
 		const decoder = await Decoder.create({
 			proresFourCc: this.config.codec as ProresFourCc,
 			useSharedMemory: Decoder.canUseSharedMemory(),
-			allowedOutputFormats: ProresDecoder._supportedVideoFrameFormats ?? undefined,
+			allowedOutputFormats: this.useVideoFrames ? ProresDecoder._supportedVideoFrameFormats! : undefined,
 		});
 		if (decoder instanceof Error) {
 			throw decoder;
@@ -142,8 +143,8 @@ class ProresDecoder extends CustomVideoDecoder {
 		}
 
 		let sample: VideoSample;
-		if (typeof VideoFrame !== 'undefined') {
-			// Create a VideoFrame directly; this avoids the frame data being copied twice
+		if (this.useVideoFrames) {
+			// Create a VideoFrame directly; this avoids the frame data being copied twice when drawing
 			const frame = new VideoFrame(result.frameData, {
 				format: result.pixelFormat as VideoPixelFormat,
 				codedWidth: result.codedWidth,
@@ -248,19 +249,50 @@ class ProresDecoder extends CustomVideoDecoder {
 }
 
 let registered = false;
+let preferVideoFrameBacking = true;
 
 /**
  * Registers an Apple ProRes decoder which Mediabunny will then use automatically when applicable. Make sure to call
  * this function before starting any decoding task.
  *
+ * You can pass optional {@link ProresDecoderOptions} for additional configuration. Only the options of the first call
+ * take effect.
+ *
  * @group \@mediabunny/prores
  * @public
  */
-export const registerProresDecoder = () => {
+export const registerProresDecoder = (options: ProresDecoderOptions = {}) => {
+	if (typeof options !== 'object' || !options) {
+		throw new TypeError('options must be an object.');
+	}
+	if (options.preferVideoFrameBacking !== undefined && typeof options.preferVideoFrameBacking !== 'boolean') {
+		throw new TypeError('options.preferVideoFrameBacking, when provided, must be a boolean.');
+	}
+
 	if (registered) {
 		return;
 	}
 	registered = true;
+	preferVideoFrameBacking = options.preferVideoFrameBacking ?? true;
 
 	registerDecoder(ProresDecoder);
+};
+
+/**
+ * Options for configuring the ProRes decoder.
+ *
+ * @group \@mediabunny/prores
+ * @public
+ */
+export type ProresDecoderOptions = {
+	/**
+	 * Whether decoded samples are backed by a `VideoFrame` when the environment supports it. This is best when the
+	 * samples are drawn to a canvas, since the frame data is then copied only once. However, it restricts the
+	 * decoder's output to the pixel formats the local `VideoFrame` implementation supports. When `false`, samples
+	 * always hold the decoded data in the source's native pixel format, which is best when the samples are read via
+	 * `VideoSample.copyTo()`.
+	 *
+	 * Defaults to `true`.
+	 */
+	preferVideoFrameBacking?: boolean;
 };
