@@ -716,7 +716,7 @@ export const setInt64 = (view: DataView, byteOffset: number, value: number, litt
  */
 export const mapAsyncGenerator = <T, U>(
 	generator: AsyncGenerator<T, void, unknown>,
-	map: (t: T) => U,
+	map: (t: T) => MaybePromise<U>,
 ): AsyncGenerator<U, void, unknown> => {
 	return {
 		async next() {
@@ -726,7 +726,8 @@ export const mapAsyncGenerator = <T, U>(
 			}
 
 			try {
-				return { value: map(result.value), done: false };
+				const mapped = map(result.value);
+				return { value: isThenable(mapped) ? await mapped : mapped, done: false };
 			} catch (error) {
 				// The consumer won't call return() after next() rejected, so we end the source ourselves
 				await generator.return();
