@@ -1307,6 +1307,37 @@ test('Decode timeline with open GOPs, fragmented MP4', async () => {
 	);
 });
 
+// Opus priming: the first frame is 21 ms long, all following frames are 20 ms. The longer first step must not
+// stretch every following frame's decode step.
+test('Decode timeline with a longer first audio frame, fragmented MP4', async () => {
+	const output = new Output({
+		format: new Mp4OutputFormat({
+			fastStart: 'fragmented',
+			minimumFragmentDuration: 0,
+		}),
+		target: new BufferTarget(),
+	});
+
+	const source = new EncodedAudioPacketSource('opus');
+	output.addAudioTrack(source);
+	await output.start();
+
+	const meta = { decoderConfig: { codec: 'opus', numberOfChannels: 2, sampleRate: 48000 } };
+	await source.add(new EncodedPacket(new Uint8Array(100), 'key', 0, 0.021), meta);
+	for (let i = 0; i < 9; i++) {
+		await source.add(new EncodedPacket(new Uint8Array(100), 'key', 0.021 + 0.02 * i, 0.02));
+	}
+
+	await output.finalize();
+
+	const samples = readSampleTimings(new Uint8Array(output.target.buffer!));
+
+	expect(samples.map(x => Math.round(1e6 * x.decodeTimestamp) / 1e6))
+		.toEqual([0, 0.021, 0.041, 0.061, 0.081, 0.101, 0.121, 0.141, 0.161, 0.181]);
+	expect(samples.map(x => Math.round(1e6 * x.duration) / 1e6))
+		.toEqual([0.021, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02]);
+});
+
 const testDecodeTimeline = async (
 	format: Mp4OutputFormat,
 	packets: [PacketType, number][],
