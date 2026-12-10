@@ -3,7 +3,7 @@ import { Input } from '../../src/input.js';
 import { BufferSource, UrlSource } from '../../src/source.js';
 import { ALL_FORMATS } from '../../src/input-format.js';
 import { assert, promiseWithResolvers } from '../../src/misc.js';
-import { AudioSampleSink, EncodedPacketSink, VideoSampleSink } from '../../src/media-sink.js';
+import { AudioSampleSink, CanvasSink, EncodedPacketSink, VideoSampleSink } from '../../src/media-sink.js';
 import { ColorAlphaMerger } from '../../src/decode.js';
 import { Output } from '../../src/output.js';
 import { MkvOutputFormat, MpegTsOutputFormat, WebMOutputFormat } from '../../src/output-format.js';
@@ -646,4 +646,26 @@ test('VP9 hidden frames stored as separate packets', async () => {
 	// Hidden-frame packets don't mess with the timestamps:
 	expect(timestamps).toHaveLength(60);
 	expect(timestamps.at(-1)).toBeCloseTo(1.969, 3);
+});
+
+// https://github.com/Vanilagy/mediabunny/issues/700
+test('Canvas iterator return() does not wait for a pending next()', async () => {
+	using input = new Input({
+		source: new UrlSource('/video.mp4'),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	const sink = new CanvasSink(track);
+
+	for (const iterator of [sink.canvases(1), sink.canvasesAtTimestamps([1])]) {
+		const settled: string[] = [];
+		const next = iterator.next().then(() => settled.push('next'));
+		await iterator.return();
+		settled.push('return');
+		await next;
+
+		expect(settled).toEqual(['return', 'next']);
+	}
 });

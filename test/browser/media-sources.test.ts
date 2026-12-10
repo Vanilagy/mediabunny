@@ -11,7 +11,8 @@ import {
 	VideoSampleSource,
 } from '../../src/media-source.js';
 import { AudioSample, VideoSample } from '../../src/sample.js';
-import { Quality } from '../../src/encode.js';
+import { canEncodeAudio, Quality } from '../../src/encode.js';
+import { Logging, LogLevel } from '../../src/logging.js';
 import { Input } from '../../src/input.js';
 import { ALL_FORMATS } from '../../src/input-format.js';
 import { BufferSource } from '../../src/source.js';
@@ -846,6 +847,51 @@ test('AudioSampleSource, resampled stereo with non-zero start timestamp', async 
 	input.dispose();
 });
 
+test('AudioSampleSource, AAC priming detection falls back to Web Audio', async ({
+	skip,
+}) => {
+	if (!await canEncodeAudio('aac', { numberOfChannels: 1, sampleRate: 48000, bitrate: 128000 })) {
+		skip();
+	}
+
+	const decodeAudioData = vi.spyOn(OfflineAudioContext.prototype, 'decodeAudioData');
+	vi.spyOn(AudioDecoder.prototype, 'configure').mockImplementation(() => {
+		throw new DOMException('Unsupported configuration', 'OperationError');
+	});
+
+	const errors = captureErrors();
+	try {
+		const buffer = await encodeAudio({ codec: 'aac', bitrate: 128000 }, makeSineWave(48000, 1, 1));
+
+		expect(decodeAudioData).toHaveBeenCalledTimes(1);
+		expect(buffer.byteLength).toBeGreaterThan(0);
+		expect(errors.list).toEqual([]);
+	} finally {
+		errors.stop();
+	}
+});
+
+test('AudioSampleSource, encoding without a priming shift when detection fails', async ({ skip }) => {
+	if (!await canEncodeAudio('opus', { numberOfChannels: 1, sampleRate: 48000, bitrate: 128000 })) {
+		skip();
+	}
+
+	vi.spyOn(AudioDecoder.prototype, 'configure').mockImplementation(() => {
+		throw new DOMException('Unsupported configuration', 'OperationError');
+	});
+
+	const errors = captureErrors();
+	try {
+		const buffer = await encodeAudio({ codec: 'opus', bitrate: 128000 }, makeSineWave(48000, 1, 1));
+
+		expect(buffer.byteLength).toBeGreaterThan(0);
+		expect(errors.list).toHaveLength(1);
+		expect(errors.list[0]).toContain('priming delay');
+	} finally {
+		errors.stop();
+	}
+});
+
 const makeSineWave = (
 	sampleRate: number,
 	numberOfChannels: number,
@@ -902,6 +948,22 @@ const readBackAudioTrack = async (buffer: ArrayBuffer) => {
 	assert(track);
 
 	return { input, track };
+};
+
+const captureErrors = () => {
+	const list: string[] = [];
+	const unsubscribe = Logging.on('error', args => list.push(args.map(String).join(' ')));
+
+	const previousLogLevel = Logging.level;
+	Logging.level = LogLevel.Silent;
+
+	return {
+		list,
+		stop: () => {
+			unsubscribe();
+			Logging.level = previousLogLevel;
+		},
+	};
 };
 
 test('Delta packets from the encoder on a hasOnlyKeyPackets track', async () => {
