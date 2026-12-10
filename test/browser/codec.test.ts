@@ -13,12 +13,15 @@ import {
 	serializeAvcDecoderConfigurationRecord,
 	countShownVideoFrames,
 	determineVideoPacketType,
+	getAudioPacketDuration,
 } from '../../src/codec-data.js';
 import { CustomAudioDecoder, registerDecoder } from '../../src/custom-coder.js';
 import { canDecode, canDecodeAudio, canDecodeVideo } from '../../src/decode.js';
 import { canEncodeVideo } from '../../src/encode.js';
 import { ALL_FORMATS } from '../../src/input-format.js';
 import { Input } from '../../src/input.js';
+import { EncodedPacketSink } from '../../src/media-sink.js';
+import { EncodedPacket } from '../../src/packet.js';
 import { assert, hexStringToBytes, toUint8Array } from '../../src/misc.js';
 import { UrlSource } from '../../src/source.js';
 
@@ -326,6 +329,61 @@ test('AV1 hidden key frame', () => {
 	const decoderConfig = { codec: 'av01.0.04M.08' };
 	expect(determineVideoPacketType('av1', decoderConfig, hexStringToBytes('1a0110'))).toBe('key');
 	expect(determineVideoPacketType('av1', decoderConfig, hexStringToBytes('1a0100'))).toBe('delta');
+});
+
+test('Audio packet durations', async () => {
+	const files = [
+		'demo.mp4',
+		'he-aac-v2.mp4',
+		'sample3.aac',
+		'preroll-test.opus',
+		'Toothsome-Meme.VBRv2.mp3',
+		'vorbis-eos.ogg',
+		'sample.flac',
+		'ac3.mp4',
+		'eac3.mp4',
+		'toothsome-dts.mp4',
+		'truehd.mp4',
+		'glitch-hop-is-dead.wav',
+	];
+
+	for (const file of files) {
+		using input = new Input({ source: new UrlSource(`/${file}`), formats: ALL_FORMATS });
+		const track = await input.getPrimaryAudioTrack();
+		assert(track);
+		const codec = await track.getCodec();
+		assert(codec);
+		const decoderConfig = await track.getDecoderConfig();
+		assert(decoderConfig);
+
+		const packets: EncodedPacket[] = [];
+		for await (const packet of new EncodedPacketSink(track).packets()) {
+			packets.push(packet);
+		}
+
+		// Containers may cut the last packet's duration short to trim the end
+		for (let i = 0; i < packets.length - 1; i++) {
+			const packet = packets[i]!;
+			const previousPacketData = i > 0 ? packets[i - 1]!.data : null;
+
+			const duration = getAudioPacketDuration(codec, decoderConfig, packet.data, previousPacketData);
+			expect(duration, `${file} at ${packet.timestamp}s`).toBeCloseTo(packet.duration, 6);
+		}
+	}
+
+	// ADTS headers, used when there's no description: 44.1 kHz with one and two raw data blocks
+	const oneBlock = hexStringToBytes('fff15080021ffc');
+	const twoBlocks = hexStringToBytes('fff15080021ffd');
+	const adtsConfig = {
+		codec: 'mp4a.40.2',
+		sampleRate: 44100,
+		numberOfChannels: 2,
+	};
+	expect(getAudioPacketDuration('aac', adtsConfig, oneBlock, null)).toBe(1024 / 44100);
+	expect(getAudioPacketDuration('aac', adtsConfig, twoBlocks, null)).toBe(2048 / 44100);
+
+	// A config at the SBR output rate
+	expect(getAudioPacketDuration('aac', { ...adtsConfig, sampleRate: 88200 }, oneBlock, null)).toBe(1024 / 44100);
 });
 
 // Keep this test last, and keep anything that calls isFirefox() out of this file: isFirefox() caches its first

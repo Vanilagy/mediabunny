@@ -32,6 +32,7 @@ import {
 	arrayArgmin,
 	MaybePromise,
 	DeepReadonly,
+	shouldThrowOnLeak,
 } from './misc';
 import { Logging } from './logging';
 
@@ -50,36 +51,42 @@ type FinalizationRegistryValue = {
 let lastVideoGcErrorLog = -Infinity;
 let lastAudioGcErrorLog = -Infinity;
 let finalizationRegistry: FinalizationRegistry<FinalizationRegistryValue> | null = null;
+
 if (typeof FinalizationRegistry !== 'undefined') {
 	finalizationRegistry = new FinalizationRegistry<FinalizationRegistryValue>((value) => {
 		const now = performance.now();
+		const throwOnLeak = shouldThrowOnLeak();
 
 		if (value.type === 'video') {
-			if (now - lastVideoGcErrorLog >= 1000) {
-				// This error is annoying but oh so important
-				Logging._error(
-					`A VideoSample was garbage collected without first being closed. For proper resource management,`
-					+ ` make sure to call close() on all your VideoSamples as soon as you're done using them.`,
-				);
-
-				lastVideoGcErrorLog = now;
-			}
-
 			if (typeof VideoFrame !== 'undefined' && value.data instanceof VideoFrame) {
 				value.data.close(); // Prevent the browser error since we're logging our own
 			}
-		} else {
-			if (now - lastAudioGcErrorLog >= 1000) {
-				Logging._error(
-					`An AudioSample was garbage collected without first being closed. For proper resource management,`
-					+ ` make sure to call close() on all your AudioSamples as soon as you're done using them.`,
-				);
 
-				lastAudioGcErrorLog = now;
+			const message = `A VideoSample was garbage collected without first being closed. For proper resource`
+				+ ` management, make sure to call close() on all your VideoSamples as soon as you're done using them.`;
+			if (throwOnLeak) {
+				throw new Error(message);
 			}
 
+			if (now - lastVideoGcErrorLog >= 1000) {
+				// This error is annoying but oh so important
+				Logging._error(message);
+				lastVideoGcErrorLog = now;
+			}
+		} else {
 			if (typeof AudioData !== 'undefined' && value.data instanceof AudioData) {
 				value.data.close();
+			}
+
+			const message = `An AudioSample was garbage collected without first being closed. For proper resource`
+				+ ` management, make sure to call close() on all your AudioSamples as soon as you're done using them.`;
+			if (throwOnLeak) {
+				throw new Error(message);
+			}
+
+			if (now - lastAudioGcErrorLog >= 1000) {
+				Logging._error(message);
+				lastAudioGcErrorLog = now;
 			}
 		}
 	});
@@ -368,6 +375,10 @@ export class VideoSample implements Disposable {
 		data: VideoFrame | CanvasImageSource | AllowSharedBufferSource | VideoSampleResource,
 		init?: VideoSampleInit,
 	) {
+		if (init?.encodeOptions !== undefined) {
+			validateVideoEncoderEncodeOptions(init.encodeOptions, 'init.encodeOptions');
+		}
+
 		if (
 			data instanceof ArrayBuffer
 			|| (typeof SharedArrayBuffer !== 'undefined' && data instanceof SharedArrayBuffer)
@@ -1770,9 +1781,7 @@ export class VideoSample implements Disposable {
 
 	/** Sets the encode options used when this sample is passed to an encoder. */
 	setEncodeOptions(newEncodeOptions: VideoEncoderEncodeOptions) {
-		if (!newEncodeOptions || typeof newEncodeOptions !== 'object') {
-			throw new TypeError('newEncodeOptions must be an object.');
-		}
+		validateVideoEncoderEncodeOptions(newEncodeOptions, 'newEncodeOptions');
 
 		// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
 		(this.encodeOptions as DeepReadonly<VideoEncoderEncodeOptions>) = newEncodeOptions;
@@ -1783,6 +1792,47 @@ export class VideoSample implements Disposable {
 		this.close();
 	}
 }
+
+// As defined by the codecs' WebCodecs registrations
+const MAX_QUANTIZERS = [
+	['avc', 51],
+	['hevc', 51],
+	['vp9', 255],
+	['av1', 255],
+] as const;
+
+export const validateVideoEncoderEncodeOptions = (
+	options: DeepReadonly<VideoEncoderEncodeOptions>,
+	subject: string,
+) => {
+	if (!options || typeof options !== 'object') {
+		throw new TypeError(`${subject} must be an object.`);
+	}
+	if (options.keyFrame !== undefined && typeof options.keyFrame !== 'boolean') {
+		throw new TypeError(`${subject}.keyFrame, when provided, must be a boolean.`);
+	}
+
+	for (const [codec, maxQuantizer] of MAX_QUANTIZERS) {
+		const codecOptions = options[codec];
+		if (codecOptions === undefined) {
+			continue;
+		}
+		if (!codecOptions || typeof codecOptions !== 'object') {
+			throw new TypeError(`${subject}.${codec}, when provided, must be an object.`);
+		}
+
+		const quantizer = codecOptions.quantizer;
+		if (
+			quantizer !== undefined
+			&& quantizer !== null
+			&& (!Number.isInteger(quantizer) || quantizer < 0 || quantizer > maxQuantizer)
+		) {
+			throw new TypeError(
+				`${subject}.${codec}.quantizer, when provided, must be an integer between 0 and ${maxQuantizer}.`,
+			);
+		}
+	}
+};
 
 /**
  * Options for transforming a {@link VideoSample}. The order of operations are:
@@ -3317,6 +3367,8 @@ export class AudioSample implements Disposable {
 		return result;
 	}
 }
+
+export const MAX_SILENCE_SAMPLE_FRAMES = 2048;
 
 export const getBytesPerSample = (format: AudioSampleFormat): number => {
 	switch (format) {

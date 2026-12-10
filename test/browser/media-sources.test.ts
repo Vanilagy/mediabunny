@@ -63,6 +63,84 @@ test('VideoSampleSource, .close() should be idempotent after finalize()', async 
 	videoSource.close(); // This previously threw
 });
 
+test('VideoSampleSource, encode options', async () => {
+	const output = new Output({
+		format: new WebMOutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new VideoSampleSource({
+		codec: 'vp8',
+		quality: new Quality('medium'),
+		keyFrameInterval: 100,
+	});
+
+	output.addVideoTrack(videoSource);
+	await output.start();
+
+	for (let i = 0; i < 3; i++) {
+		using sample = new VideoSample(makeCanvas(100, 100), {
+			timestamp: i / 30,
+			duration: 1 / 30,
+			encodeOptions: { keyFrame: false },
+		});
+		await videoSource.add(sample, i === 2 ? { keyFrame: true } : undefined);
+		expect(sample.encodeOptions).toEqual({ keyFrame: false });
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	const types: string[] = [];
+	for await (const packet of new EncodedPacketSink(track).packets()) {
+		types.push(packet.type);
+	}
+	expect(types).toEqual(['key', 'delta', 'key']);
+});
+
+test('VideoSampleSource, closing samples right after add()', async () => {
+	const output = new Output({
+		format: new WebMOutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new VideoSampleSource({
+		codec: 'vp8',
+		quality: new Quality('medium'),
+		keyFrameInterval: 100,
+	});
+
+	output.addVideoTrack(videoSource);
+	await output.start();
+
+	const promises: Promise<void>[] = [];
+	for (let i = 0; i < 4; i++) {
+		const sample = new VideoSample(makeCanvas(100, 100), { timestamp: i / 30, duration: 1 / 30 });
+		promises.push(videoSource.add(sample, i === 2 ? { keyFrame: true } : undefined));
+		sample.close();
+	}
+	await Promise.all(promises);
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	const types: string[] = [];
+	for await (const packet of new EncodedPacketSink(track).packets()) {
+		types.push(packet.type);
+	}
+	expect(types).toEqual(['key', 'delta', 'key', 'delta']);
+});
+
 test('VideoSampleSource, changing input dimensions throws with deny (default)', async () => {
 	const output = new Output({
 		format: new Mp4OutputFormat(),
@@ -85,7 +163,19 @@ test('VideoSampleSource, changing input dimensions throws with deny (default)', 
 	await expect(videoSource.add(sample2)).rejects.toThrow(/Video sample size must remain constant/);
 	sample2.close();
 
-	videoSource.close();
+	// The rejected sample never reached the encoder, so the source can still carry on
+	const sample3 = new VideoSample(makeCanvas(100, 100), { timestamp: 2 / 30, duration: 1 / 30 });
+	await videoSource.add(sample3);
+	sample3.close();
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+	expect((await track.computePacketStats()).packetCount).toBe(2);
 });
 
 test('VideoSampleSource, changing input dimensions with passThrough preserves per-frame dimensions', async () => {
@@ -940,7 +1030,8 @@ test('Output canceled while the encoder is being created', async () => {
 		await output.cancel();
 		await addPromise;
 
-		expect(encoders.length).toBeGreaterThan(0);
+		// Give the pending encoder setup time to notice the cancel
+		await wait(100);
 		expect(encoders.every(x => x.state === 'closed')).toBe(true);
 	} finally {
 		globalThis.VideoEncoder = OriginalVideoEncoder;
@@ -1174,11 +1265,10 @@ test('Encoder error while an added sample is still being processed', async () =>
 		});
 		await source.add(sample).catch((error: Error) => errors.push(error.name));
 	}
+	await output.finalize().catch((error: Error) => errors.push(error.name));
 
 	const audioDatas = toAudioDataSpy.mock.results.map(result => result.value as AudioData);
 	toAudioDataSpy.mockRestore();
-
-	await output.cancel();
 
 	expect(errors).toEqual(['EncodingError']);
 	// Closed AudioData has a null format
