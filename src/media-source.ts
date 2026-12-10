@@ -2914,15 +2914,19 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 					codecError ??= error;
 				},
 			});
+
 			try {
 				decoder.configure(primingDecoderConfig);
+
 				for (const chunk of chunks) {
 					decoder.decode(chunk);
 				}
 				await decoder.flush();
+
 				if (codecError) {
 					throw codecError;
 				}
+
 				assert(peakIndex !== null);
 			} finally {
 				if (decoder.state !== 'closed') {
@@ -2944,9 +2948,11 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 				const adts = wrapAacPrimingProbeInAdts(chunks, primingDecoderConfig);
 				const context = new OfflineAudioContext(numberOfChannels, 1, sampleRate);
 				const buffer = await context.decodeAudioData(adts);
+
 				peakIndex = null;
 				peakValue = -Infinity;
 				decodedFrames = 0;
+
 				findPeak(buffer.getChannelData(0));
 				assert(peakIndex !== null);
 			} catch {
