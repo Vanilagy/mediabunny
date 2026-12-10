@@ -367,8 +367,8 @@ test('Duration of a cluster\'s last block from the next cluster with the track',
 		source: new BufferSource(matroska(
 			info(),
 			tracks(
-				audioTrack(1, 'A_MPEG/L3', uintElement(EBMLId.DefaultDuration, 21_333_333)),
-				audioTrack(2, 'A_MPEG/L3'),
+				audioTrack(1, 'A_MPEG/L3'),
+				audioTrack(2, 'A_MPEG/L3', uintElement(EBMLId.DefaultDuration, 21_333_333)),
 			),
 			cluster(0, simpleBlock(1, 0, 0x80), simpleBlock(1, 40, 0x80), simpleBlock(2, 0, 0x80)),
 			cluster(100, simpleBlock(2, 0, 0x80)),
@@ -376,7 +376,8 @@ test('Duration of a cluster\'s last block from the next cluster with the track',
 		)),
 		formats: ALL_FORMATS,
 	});
-	const sink = new EncodedPacketSink((await input.getAudioTracks())[0]!);
+	const [firstTrack, secondTrack] = await input.getAudioTracks();
+	const sink = new EncodedPacketSink(firstTrack!);
 
 	const lookedUpPacket = await sink.getPacket(0.1);
 	expect(lookedUpPacket!.timestamp).toBe(0.04);
@@ -387,8 +388,16 @@ test('Duration of a cluster\'s last block from the next cluster with the track',
 		durations.push(packet.duration);
 	}
 
-	// Only the very last block has no next packet, so it keeps the default duration
-	expect(durations).toEqual([0.04, 0.16, 0.04, 0.021]);
+	// Only the very last block has no next packet
+	expect(durations).toEqual([0.04, 0.16, 0.04, 0]);
+
+	// The default duration takes precedence over the distance to the next cluster
+	const secondDurations: number[] = [];
+	for await (const packet of new EncodedPacketSink(secondTrack!).packets()) {
+		secondDurations.push(packet.duration);
+	}
+
+	expect(secondDurations).toEqual([0.021, 0.021]);
 });
 
 test('Laced frames with a fractional default duration', async () => {

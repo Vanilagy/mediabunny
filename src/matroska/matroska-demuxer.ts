@@ -2636,8 +2636,13 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 
 		block.processed = true;
 
-		if (!trackData.lastBlockDurationResolved && blockIndex === last(trackData.presentationTimestamps)!.blockIndex) {
-			// The last block lasts until the track's next packet, which lives in a later cluster
+		if (
+			!trackData.lastBlockDurationResolved
+			&& block.duration === 0
+			&& blockIndex === last(trackData.presentationTimestamps)!.blockIndex
+		) {
+			// The last block has no duration of its own, so it lasts until the track's next packet, which lives in a
+			// later cluster
 			const nextLocation = await this.performClusterLookup(
 				cluster,
 				(otherCluster) => {
@@ -2663,9 +2668,8 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 					block.duration = nextTimestamp - block.timestamp;
 					trackData.endTimestamp = nextTimestamp;
 				}
-			} else if (block.duration === 0 && info?.type === 'audio' && info.codec) {
-				// Nothing comes after the track's last block and it has no duration of its own, so let's compute the
-				// packet's duration from its contents
+			} else if (info?.type === 'audio' && info.codec) {
+				// Nothing comes after the track's last block, so let's compute the packet's duration from its contents
 				const decoderConfig: AudioDecoderConfig = {
 					codec: extractAudioCodecString(info),
 					numberOfChannels: info.numberOfChannels,
