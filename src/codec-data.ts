@@ -2769,6 +2769,7 @@ export const determineAudioPacketType = (codec: AudioCodec, packetData: Uint8Arr
 
 export enum FlacBlockType {
 	STREAMINFO = 0,
+	SEEKTABLE = 3,
 	VORBIS_COMMENT = 4,
 	PICTURE = 6,
 }

@@ -16,6 +16,7 @@ import {
 	AsyncMutex,
 	binarySearchLessOrEqual,
 	isThenable,
+	last,
 	roundIfAlmostInteger,
 	textDecoder,
 	UNDETERMINED_LANGUAGE,
@@ -27,6 +28,7 @@ import {
 	Reader,
 	readU24Be,
 	readU32Be,
+	readU64Be,
 	readU8,
 } from '../reader';
 import { DEFAULT_TRACK_DISPOSITION, MetadataTags } from '../metadata';
@@ -40,6 +42,7 @@ import {
 } from './flac-misc';
 import { Bitstream } from '../../shared/bitstream';
 import { ID3_V2_HEADER_SIZE, parseId3V2Tag, readId3V2Header } from '../id3';
+import { ReadableStreamSource } from '../source';
 
 type FlacAudioInfo = {
 	numberOfChannels: number;
@@ -53,10 +56,21 @@ type FlacAudioInfo = {
 };
 
 type Sample = {
+	index: number;
 	blockOffset: number;
 	blockSize: number;
 	byteOffset: number;
 	byteSize: number;
+};
+
+type SampleRun = {
+	samples: Sample[]; // Frames that directly follow each other, never empty
+	complete: boolean; // Whether all frames up to the next run (or up to the end of the stream) are loaded
+};
+
+type SeekPoint = {
+	sampleNumber: number;
+	byteOffset: number;
 };
 
 type NextFlacFrameResult = {
@@ -70,18 +84,22 @@ type NextFlacFrameResult = {
 export class FlacDemuxer extends Demuxer {
 	reader: Reader;
 
-	loadedSamples: Sample[] = []; // All samples from the start of the file to lastLoadedPos
+	// Sorted. The first run starts with the first frame, the others where seeking jumped to a seek point. Runs are kept
+	// apart even once the frames between them are loaded, so that loaded samples never have to be moved.
+	sampleRuns: SampleRun[] = [];
+	seekPoints: SeekPoint[] = [];
 
 	metadataPromise: Promise<void> | null = null;
 	trackBacking: FlacAudioTrackBacking | null = null;
 	metadataTags: MetadataTags = {};
 
 	audioInfo: FlacAudioInfo | null = null;
-	lastLoadedPos: number | null = null;
+	firstFramePos: number | null = null;
+	firstFrameNum: number | null = null;
 	blockingBit: number | null = null;
 
 	readingMutex = new AsyncMutex();
-	lastSampleLoaded = false;
+	noFrames = false;
 
 	constructor(input: Input) {
 		super(input);
@@ -220,6 +238,44 @@ export class FlacDemuxer extends Demuxer {
 						this.trackBacking = new FlacAudioTrackBacking(this);
 						break;
 					}
+					case FlacBlockType.SEEKTABLE: {
+						// Like the Ogg demuxer's bisection, seek points are only used when we can read anywhere in the
+						// file (ReadableStreamSource knows its size once the stream has ended, but may have evicted the
+						// bytes by then). They're also only used for fixed block size streams, where a frame's number
+						// gives its exact index and sample offset, the same as reading all frames before it would.
+						if (
+							!this.audioInfo
+							|| this.audioInfo.minimumBlockSize !== this.audioInfo.maximumBlockSize
+							|| this.reader.fileSize === null
+							|| this.reader.source instanceof ReadableStreamSource
+						) {
+							break;
+						}
+
+						// Parse seektable block
+						// https://www.rfc-editor.org/rfc/rfc9639.html#name-seektable
+						let seekTableBlock = this.reader.requestSlice(currentPos, size);
+						if (isThenable(seekTableBlock)) seekTableBlock = await seekTableBlock;
+
+						for (let i = 0; seekTableBlock && i < Math.floor(size / 18); i++) {
+							const sampleNumber = readU64Be(seekTableBlock);
+							const byteOffset = readU64Be(seekTableBlock); // Relative to the first frame
+							seekTableBlock.skip(2); // Number of samples in the target frame
+
+							// Skip placeholder points (sample number 0xFFFFFFFFFFFFFFFF) and points that aren't sorted
+							const lastSeekPoint = this.seekPoints[this.seekPoints.length - 1];
+							if (
+								Number.isSafeInteger(sampleNumber)
+								&& (!lastSeekPoint || (
+									sampleNumber > lastSeekPoint.sampleNumber && byteOffset > lastSeekPoint.byteOffset
+								))
+							) {
+								this.seekPoints.push({ sampleNumber, byteOffset });
+							}
+						}
+
+						break;
+					}
 					case FlacBlockType.VORBIS_COMMENT: {
 						// Parse vorbis comment block
 						// https://www.rfc-editor.org/rfc/rfc9639.html#name-vorbis-comment
@@ -301,15 +357,21 @@ export class FlacDemuxer extends Demuxer {
 			}
 
 			// Even if no block was flagged as the last one, the audio frames come after the metadata
-			this.lastLoadedPos = currentPos;
+			this.firstFramePos = currentPos;
 
 			if (!this.audioInfo) {
 				throw new Error('Missing STREAMINFO metadata block! Corrupted FLAC file.');
 			}
+
+			const { totalSamples } = this.audioInfo;
+			const fileSize = this.reader.fileSize ?? 0; // Known if there are seek points
+			this.seekPoints = this.seekPoints
+				.map(x => ({ sampleNumber: x.sampleNumber, byteOffset: currentPos + x.byteOffset }))
+				.filter(x => (totalSamples === 0 || x.sampleNumber < totalSamples) && x.byteOffset < fileSize);
 		})());
 	}
 
-	async readNextFlacFrame(startPos: number): Promise<NextFlacFrameResult | null> {
+	async readNextFlacFrame(startPos: number, endPos: number | null): Promise<NextFlacFrameResult | null> {
 		assert(this.audioInfo);
 		// we expect that there are at least `minimumFrameSize` bytes left in the file
 
@@ -379,6 +441,17 @@ export class FlacDemuxer extends Demuxer {
 		slice.filePos = startPos + effectiveMinFrameSize;
 
 		while (true) {
+			// Reached the next frame that's already loaded, packet is over
+			if (endPos !== null && slice.filePos >= endPos) {
+				return {
+					num: frameHeader.num,
+					blockSize: frameHeader.blockSize,
+					sampleRate: frameHeader.sampleRate,
+					size: endPos - startPos,
+					isLastFrame: false,
+				};
+			}
+
 			// Reached end of the file, packet is over
 			if (slice.filePos > slice.end - minimumHeaderLength) {
 				return {
@@ -540,38 +613,91 @@ export class FlacDemuxer extends Demuxer {
 		return { num, blockSize, sampleRate };
 	}
 
-	async advanceReader() {
+	/**
+	 * Loads the frame following the run at `runIndex` (-1 for the first frame). If `targetBlockOffset` is given and
+	 * there's a seek point between the two, jumps to that seek point instead and starts a new run there.
+	 */
+	async advanceReader(runIndex: number, targetBlockOffset: number | null = null) {
 		await this.readMetadata();
-		assert(this.lastLoadedPos !== null);
+		assert(this.firstFramePos !== null);
 		assert(this.audioInfo);
-		const startPos = this.lastLoadedPos;
-		const frame = await this.readNextFlacFrame(startPos);
 
-		if (!frame) {
+		const run = this.sampleRuns[runIndex];
+		const prevSample = run && last(run.samples)!;
+		let startPos = this.firstFramePos;
+		let blockOffset = 0;
+		let index = 0;
+		if (prevSample) {
+			startPos = prevSample.byteOffset + prevSample.byteSize;
+			blockOffset = prevSample.blockOffset + prevSample.blockSize;
+			index = prevSample.index + 1;
+		}
+
+		// A frame never reaches into the next run. In a valid stream, it ends there anyway, and in a broken one, this
+		// keeps the packets already returned from the next run valid.
+		const nextRun = this.sampleRuns[runIndex + 1];
+		const endPos = nextRun ? nextRun.samples[0]!.byteOffset : null;
+
+		// Seek points are only kept for eligible streams (see readMetadata), and need frames numbered by frame
+		let seekPointIndex = -1;
+		if (run && targetBlockOffset !== null && this.blockingBit === 0) {
+			seekPointIndex = binarySearchLessOrEqual(this.seekPoints, targetBlockOffset, x => x.sampleNumber);
+			const seekPoint = this.seekPoints[seekPointIndex];
+
+			if (
+				seekPoint
+				&& seekPoint.sampleNumber > blockOffset
+				&& seekPoint.byteOffset > startPos
+				&& (endPos === null || seekPoint.byteOffset < endPos)
+			) {
+				startPos = seekPoint.byteOffset;
+				blockOffset = seekPoint.sampleNumber;
+				index = seekPoint.sampleNumber / this.audioInfo.maximumBlockSize;
+			} else {
+				seekPointIndex = -1;
+			}
+		}
+
+		const frame = await this.readNextFlacFrame(startPos, endPos);
+
+		if (seekPointIndex !== -1) {
+			assert(this.firstFrameNum !== null);
+
+			if (!frame || frame.num - this.firstFrameNum !== index) {
+				// The seek point doesn't lead to the frame it claims to, so drop it. The caller will then try the
+				// previous seek point, or end up reading the frames one by one.
+				this.seekPoints.splice(seekPointIndex, 1);
+				return;
+			}
+		} else if (!frame) {
 			// Unexpected case, failed to read next FLAC frame
 			// handling gracefully
-			this.lastSampleLoaded = true;
+			if (run) {
+				run.complete = true;
+			} else {
+				this.noFrames = true;
+			}
 			return;
 		}
 
-		const lastSample = this.loadedSamples[this.loadedSamples.length - 1];
-		const blockOffset = lastSample
-			? lastSample.blockOffset + lastSample.blockSize
-			: 0;
+		if (!run) {
+			this.firstFrameNum = frame.num;
+		}
 
 		const sample: Sample = {
+			index,
 			blockOffset,
 			blockSize: frame.blockSize,
 			byteOffset: startPos,
 			byteSize: frame.size,
 		};
+		const complete = frame.isLastFrame || startPos + frame.size === endPos;
 
-		this.lastLoadedPos = this.lastLoadedPos + frame.size;
-		this.loadedSamples.push(sample);
-
-		if (frame.isLastFrame) {
-			this.lastSampleLoaded = true;
-			return;
+		if (run && seekPointIndex === -1) {
+			run.samples.push(sample);
+			run.complete = complete;
+		} else {
+			this.sampleRuns.splice(runIndex + 1, 0, { samples: [sample], complete });
 		}
 	}
 }
@@ -685,34 +811,30 @@ class FlacAudioTrackBacking implements InputAudioTrackBacking {
 			const timestampInSamples = roundIfAlmostInteger(timestamp * this.demuxer.audioInfo.sampleRate);
 
 			while (true) {
-				const packetIndex = binarySearchLessOrEqual(
-					this.demuxer.loadedSamples,
-					timestampInSamples,
-					x => x.blockOffset,
-				);
-				if (packetIndex === -1) {
-					if (this.demuxer.lastSampleLoaded) {
+				const runs = this.demuxer.sampleRuns;
+				const runIndex = binarySearchLessOrEqual(runs, timestampInSamples, x => x.samples[0]!.blockOffset);
+				if (runIndex === -1) {
+					if (this.demuxer.noFrames) {
 						return null; // There are no packets at all
 					}
 
-					await this.demuxer.advanceReader();
+					await this.demuxer.advanceReader(-1);
 					continue;
 				}
 
-				const packet = this.demuxer.loadedSamples[packetIndex]!;
-				if (packet.blockOffset + packet.blockSize <= timestampInSamples) {
-					if (this.demuxer.lastSampleLoaded) {
-						return this.getPacketAtIndex(
-							this.demuxer.loadedSamples.length - 1,
-							options,
-						);
-					}
-
-					await this.demuxer.advanceReader();
+				const run = runs[runIndex]!;
+				const sampleIndex = binarySearchLessOrEqual(run.samples, timestampInSamples, x => x.blockOffset);
+				const packet = run.samples[sampleIndex]!;
+				if (
+					packet.blockOffset + packet.blockSize <= timestampInSamples
+					&& packet === last(run.samples)
+					&& !run.complete
+				) {
+					await this.demuxer.advanceReader(runIndex, timestampInSamples);
 					continue;
 				}
 
-				return this.getPacketAtIndex(packetIndex, options);
+				return this.getPacketForSample(packet, options);
 			}
 		} finally {
 			release();
@@ -725,22 +847,21 @@ class FlacAudioTrackBacking implements InputAudioTrackBacking {
 	): Promise<EncodedPacket | null> {
 		const release = await this.demuxer.readingMutex.acquire();
 		try {
-			const nextIndex = packet.sequenceNumber + 1;
-			if (
-				this.demuxer.lastSampleLoaded
-				&& nextIndex >= this.demuxer.loadedSamples.length
-			) {
-				return null;
+			const runs = this.demuxer.sampleRuns;
+			const runIndex = binarySearchLessOrEqual(runs, packet.sequenceNumber, x => x.samples[0]!.index);
+			const run = runs[runIndex];
+			// Frames in a run follow each other, so the index is just the distance from the run's first frame
+			const sampleIndex = run ? packet.sequenceNumber - run.samples[0]!.index : -1;
+			if (!run || sampleIndex >= run.samples.length) {
+				throw new Error('Packet was not created from this track.');
 			}
 
 			// Ensure the next sample exists
-			while (
-				nextIndex >= this.demuxer.loadedSamples.length
-				&& !this.demuxer.lastSampleLoaded
-			) {
-				await this.demuxer.advanceReader();
+			while (sampleIndex === run.samples.length - 1 && !run.complete) {
+				await this.demuxer.advanceReader(runIndex);
 			}
-			return this.getPacketAtIndex(nextIndex, options);
+
+			return this.getPacketForSample(run.samples[sampleIndex + 1] ?? runs[runIndex + 1]?.samples[0], options);
 		} finally {
 			release();
 		}
@@ -760,11 +881,10 @@ class FlacAudioTrackBacking implements InputAudioTrackBacking {
 		return this.getNextPacket(packet, options);
 	}
 
-	async getPacketAtIndex(
-		sampleIndex: number,
+	async getPacketForSample(
+		rawSample: Sample | undefined,
 		options: PacketRetrievalOptions,
 	): Promise<EncodedPacket | null> {
-		const rawSample = this.demuxer.loadedSamples[sampleIndex];
 		if (!rawSample) {
 			return null;
 		}
@@ -794,7 +914,7 @@ class FlacAudioTrackBacking implements InputAudioTrackBacking {
 			'key',
 			timestamp,
 			duration,
-			sampleIndex,
+			rawSample.index,
 			rawSample.byteSize,
 		);
 	}
@@ -807,13 +927,13 @@ class FlacAudioTrackBacking implements InputAudioTrackBacking {
 		try {
 			// Ensure the next sample exists
 			while (
-				this.demuxer.loadedSamples.length === 0
-				&& !this.demuxer.lastSampleLoaded
+				this.demuxer.sampleRuns.length === 0
+				&& !this.demuxer.noFrames
 			) {
-				await this.demuxer.advanceReader();
+				await this.demuxer.advanceReader(-1);
 			}
 
-			return this.getPacketAtIndex(0, options);
+			return this.getPacketForSample(this.demuxer.sampleRuns[0]?.samples[0], options);
 		} finally {
 			release();
 		}

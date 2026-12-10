@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
 import { assert, toUint8Array } from '../../src/misc.js';
 import { Input } from '../../src/input.js';
-import { BufferSource, CustomSource, FilePathSource } from '../../src/source.js';
+import { BufferSource, CustomSource, FilePathSource, ReadableStreamSource, Source } from '../../src/source.js';
 import { ALL_FORMATS, FLAC } from '../../src/input-format.js';
 import { EncodedPacketSink } from '../../src/media-sink.js';
 import { EncodedAudioPacketSource } from '../../src/media-source.js';
@@ -740,4 +740,112 @@ test('Output with more than 2^32 samples', async () => {
 	});
 	const track = (await outputAsInput.getPrimaryAudioTrack())!;
 	expect(await track.getDurationFromMetadata()).toBe(frameCount * blockSize / decoderConfig.sampleRate);
+});
+
+// sample.flac with a SEEKTABLE after its STREAMINFO block: every 20th frame, a placeholder, a seek point that doesn't
+// point to a frame header and an unsorted one
+const withSeekTable = async () => {
+	const original = new Uint8Array(await fs.readFile(SAMPLE_PATH));
+	using reference = new Input({ source: new BufferSource(original), formats: ALL_FORMATS });
+	const packets: EncodedPacket[] = [];
+	for await (const packet of new EncodedPacketSink((await reference.getPrimaryAudioTrack())!).packets()) {
+		packets.push(packet);
+	}
+
+	// The frames run up to the end of the file
+	let pos = original.byteLength - packets.reduce((sum, x) => sum + x.byteLength, 0);
+	const frameOffsets = packets.map(x => (pos += x.byteLength) - x.byteLength);
+	const firstFramePos = frameOffsets[0]!;
+
+	const seekPoints = [[0xffffffffffffffffn, 0]];
+	for (let i = 0; i < packets.length; i += 20) {
+		seekPoints.push([BigInt(i * BLOCK_SIZE), frameOffsets[i]! - firstFramePos + (i === 200 ? 1 : 0)]);
+	}
+	seekPoints.push([50n * BigInt(BLOCK_SIZE), frameOffsets[50]! - firstFramePos]);
+
+	const seekTable = new DataView(new ArrayBuffer(4 + 18 * seekPoints.length));
+	seekTable.setUint32(0, (3 << 24) | (18 * seekPoints.length));
+	seekPoints.forEach(([sampleNumber, offset], i) => {
+		seekTable.setBigUint64(4 + 18 * i, BigInt(sampleNumber!));
+		seekTable.setBigUint64(12 + 18 * i, BigInt(offset!));
+		seekTable.setUint16(20 + 18 * i, BLOCK_SIZE);
+	});
+	// 42 is the end of the STREAMINFO block
+	const bytes = new Uint8Array([
+		...original.subarray(0, 42),
+		...new Uint8Array(seekTable.buffer),
+		...original.subarray(42),
+	]);
+
+	const open = (source: Source = new BufferSource(bytes)) => new Input({ source, formats: ALL_FORMATS });
+	return { bytes, packets, frameOffset: (i: number) => frameOffsets[i]! + seekTable.byteLength, open };
+};
+
+const expectSamePacket = (actual: EncodedPacket | null, expected: EncodedPacket | undefined) => {
+	expect([actual?.timestamp, actual?.duration, actual?.sequenceNumber, actual?.data])
+		.toEqual([expected?.timestamp, expected?.duration, expected?.sequenceNumber, expected?.data]);
+};
+
+test('Seeking with a SEEKTABLE', async () => {
+	const file = await withSeekTable();
+	let bytesRead = 0;
+	using input = file.open(new CustomSource({
+		getSize: () => file.bytes.byteLength,
+		read: (start, end) => (bytesRead += end - start, file.bytes.subarray(start, end)),
+		prefetchProfile: 'none',
+	}));
+	const sink = new EncodedPacketSink((await input.getPrimaryAudioTrack())!);
+
+	// Seek point 200 is broken, so this goes through seek point 180
+	const packet = await sink.getPacket(19);
+	expectSamePacket(packet, file.packets[204]);
+	expectSamePacket(await sink.getNextPacket(packet!), file.packets[205]);
+	expect(bytesRead).toBeLessThan(file.bytes.byteLength / 2);
+
+	// Seeking backward, then reading all packets fills the frames that were skipped
+	expectSamePacket(await sink.getPacket(10.5), file.packets[113]);
+	let i = 0;
+	for await (const packet of sink.packets()) {
+		expectSamePacket(packet, file.packets[i++]);
+	}
+	expect(i).toBe(file.packets.length);
+});
+
+test('Seeking with a SEEKTABLE into a broken stream', async () => {
+	const file = await withSeekTable();
+	file.bytes[file.frameOffset(40) + 4]! ^= 0xff; // Breaks the header of frame 40
+
+	using input = file.open();
+	const sink = new EncodedPacketSink((await input.getPrimaryAudioTrack())!);
+	const jumpedTo = await sink.getPacket(100 * BLOCK_SIZE / 44100);
+	expect(jumpedTo?.sequenceNumber).toBe(100);
+
+	// The frames that were already returned stay valid, and the frame before the broken one ends where they start
+	const sequenceNumbers: number[] = [];
+	for await (const packet of sink.packets(undefined, undefined, { metadataOnly: true })) {
+		sequenceNumbers.push(packet.sequenceNumber);
+	}
+	expect(sequenceNumbers).toEqual([
+		...Array.from({ length: 40 }, (_, i) => i),
+		...Array.from({ length: file.packets.length - 100 }, (_, i) => 100 + i),
+	]);
+	expect((await sink.getNextPacket(jumpedTo!))?.sequenceNumber).toBe(101);
+});
+
+test('SEEKTABLE is not used without random access', async () => {
+	const file = await withSeekTable();
+	using input = file.open(new ReadableStreamSource(new ReadableStream({
+		start(controller) {
+			for (let i = 0; i < file.bytes.byteLength; i += 2 ** 14) {
+				controller.enqueue(file.bytes.slice(i, i + 2 ** 14));
+			}
+			controller.close();
+		},
+	}), { maxCacheSize: 2 ** 16 }));
+	const sink = new EncodedPacketSink((await input.getPrimaryAudioTrack())!);
+
+	// Only metadata, since the data of the first packet is evicted from the cache by then
+	const first = await sink.getFirstPacket({ metadataOnly: true });
+	expect((await sink.getPacket(15, { metadataOnly: true }))?.timestamp).toBe(file.packets[161]!.timestamp);
+	expect((await sink.getNextPacket(first!, { metadataOnly: true }))?.sequenceNumber).toBe(1);
 });
