@@ -306,18 +306,23 @@ export class MpegTsDemuxer extends Demuxer {
 
 					bitstream.skipBits(40);
 
+					let hasFurtherPrograms = false;
 					while (sectionEndPos - bitstream.pos > BITS_IN_CRC_32) {
 						const programNumber = bitstream.readBits(16);
 						bitstream.skipBits(3); // Reserved
 						const id = bitstream.readBits(13);
 
 						if (programNumber !== 0) {
-							if (programMapPid !== null) {
-								throw new Error('Only files with a single program are supported.');
-							} else {
+							if (programMapPid === null) {
 								programMapPid = id;
+							} else {
+								hasFurtherPrograms = true;
 							}
 						}
+					}
+
+					if (hasFurtherPrograms) {
+						Logging._warn('MPEG-TS file contains multiple programs; only the first one is exposed.');
 					}
 
 					if (programMapPid === null) {

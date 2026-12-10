@@ -9,6 +9,7 @@
 import { TrackType } from '../output';
 import {
 	determineAudioPacketType,
+	getAudioPacketDuration,
 	extractAv1CodecInfoFromPacket,
 	extractDtsFourCcFromPacket,
 	extractAvcDecoderConfigurationRecord,
@@ -145,12 +146,13 @@ type ClusterTrackData = {
 	track: InternalTrack;
 	startTimestamp: number;
 	endTimestamp: number;
-	firstKeyFrameTimestamp: number | null;
+	hasKeyFrame: boolean;
 	blocks: ClusterBlock[];
 	presentationTimestamps: {
 		timestamp: number;
 		blockIndex: number;
 	}[];
+	lastBlockDurationResolved: boolean;
 };
 
 enum BlockLacing {
@@ -163,12 +165,20 @@ enum BlockLacing {
 type ClusterBlock = {
 	timestamp: number;
 	duration: number;
-	isKeyFrame: boolean;
+	isKeyFrame: boolean; // Whether any of its frames is a key frame
 	data: Uint8Array;
+	dataFilePos: number;
 	lacing: BlockLacing;
-	decoded: boolean;
-	postProcessed: boolean; // For codec-specific processing
+	frames: BlockFrame[];
+	processed: boolean; // Content decoding and codec-specific processing
 	mainAdditional: Uint8Array | null;
+};
+
+type BlockFrame = {
+	offset: number; // Into the block's data
+	size: number;
+	filePos: number;
+	isKeyFrame: boolean;
 };
 
 type CuePoint = {
@@ -754,13 +764,29 @@ export class MatroskaDemuxer extends Demuxer {
 			// This must hold, as track datas only get created if a block for that track is encountered
 			assert(trackData.blocks.length > 0);
 
-			let hasLacedBlocks = false;
+			// The container's key flags can't be trusted for audio: some files don't mark their packets as key packets
+			// (I'm looking at you, Firefox, https://github.com/Vanilagy/mediabunny/issues/192), and laced frames all
+			// inherit their block's flag. So the frames decide themselves (unless they still need to be decoded).
+			const audioCodec = track.info?.type === 'audio' ? track.info.codec : null;
+			const framesDetermineKeyFrames = audioCodec !== null && (
+				track.decodingInstructions.length === 0
+				|| !AUDIO_CODECS_WITH_DELTA_PACKETS.includes(audioCodec)
+			);
 
-			for (let i = 0; i < trackData.blocks.length; i++) {
-				const block = trackData.blocks[i]!;
+			for (const block of trackData.blocks) {
 				block.timestamp += cluster.timestamp;
+				block.frames = this.getBlockFrames(block);
 
-				hasLacedBlocks ||= block.lacing !== BlockLacing.None;
+				if (framesDetermineKeyFrames) {
+					block.isKeyFrame = false;
+					for (const frame of block.frames) {
+						const frameData = block.data.subarray(frame.offset, frame.offset + frame.size);
+						frame.isKeyFrame = determineAudioPacketType(audioCodec, frameData) === 'key';
+						block.isKeyFrame ||= frame.isKeyFrame;
+					}
+				}
+
+				trackData.hasKeyFrame ||= block.isKeyFrame;
 			}
 
 			trackData.presentationTimestamps = trackData.blocks
@@ -777,44 +803,9 @@ export class MatroskaDemuxer extends Demuxer {
 					currentBlock.duration = nextEntry.timestamp - currentBlock.timestamp;
 				} else if (currentBlock.duration === 0) {
 					if (track.defaultDuration != null) {
-						if (currentBlock.lacing === BlockLacing.None) {
-							currentBlock.duration = Math.round(track.defaultDuration);
-						} else {
-							// Handled by the lace resolution code
-						}
+						currentBlock.duration = Math.round(currentBlock.frames.length * track.defaultDuration);
 					}
 				}
-			}
-
-			if (hasLacedBlocks) {
-				// Perform lace resolution. Here, we expand each laced block into multiple blocks where each contains
-				// one frame of the lace. We do this after determining block timestamps so we can properly distribute
-				// the block's duration across the laced frames.
-				trackData.blocks = this.expandLacedBlocks(trackData.blocks, track);
-
-				// Recompute since blocks have changed
-				trackData.presentationTimestamps = trackData.blocks
-					.map((block, i) => ({ timestamp: block.timestamp, blockIndex: i }))
-					.sort((a, b) => a.timestamp - b.timestamp);
-			}
-
-			if (track.info?.type === 'audio' && track.info.codec) {
-				// The container's key flags can't be trusted for audio: some files don't mark their packets as key
-				// packets (I'm looking at you, Firefox, https://github.com/Vanilagy/mediabunny/issues/192), and laced
-				// frames all inherit their block's flag. So the frames decide themselves (unless they still need to
-				// be decoded).
-				const hasDeltaPackets = AUDIO_CODECS_WITH_DELTA_PACKETS.includes(track.info.codec);
-				for (const block of trackData.blocks) {
-					if (block.decoded || !hasDeltaPackets) {
-						block.isKeyFrame = determineAudioPacketType(track.info.codec, block.data) === 'key';
-					}
-				}
-			}
-
-			const firstKeyEntry = trackData.presentationTimestamps
-				.find(x => trackData.blocks[x.blockIndex]!.isKeyFrame);
-			if (firstKeyEntry) {
-				trackData.firstKeyFrameTimestamp = firstKeyEntry.timestamp;
 			}
 
 			const firstBlock = trackData.blocks[trackData.presentationTimestamps[0]!.blockIndex]!;
@@ -840,7 +831,7 @@ export class MatroskaDemuxer extends Demuxer {
 				track.clusterPositionCache.splice(insertionIndex + 1, 0, {
 					elementStartPos: cluster.elementStartPos,
 					startTimestamp: trackData.startTimestamp,
-					hasKeyFrame: trackData.firstKeyFrameTimestamp !== null,
+					hasKeyFrame: trackData.hasKeyFrame,
 				});
 			}
 		}
@@ -866,9 +857,10 @@ export class MatroskaDemuxer extends Demuxer {
 				track,
 				startTimestamp: 0,
 				endTimestamp: 0,
-				firstKeyFrameTimestamp: null,
+				hasKeyFrame: false,
 				blocks: [],
 				presentationTimestamps: [],
+				lastBlockDurationResolved: false,
 			};
 			cluster.trackData.set(trackNumber, trackData);
 		}
@@ -876,134 +868,123 @@ export class MatroskaDemuxer extends Demuxer {
 		return trackData;
 	}
 
-	expandLacedBlocks(blocks: ClusterBlock[], track: InternalTrack) {
+	getBlockFrames(block: ClusterBlock): BlockFrame[] {
+		if (block.lacing === BlockLacing.None) {
+			return [{
+				offset: 0,
+				size: block.data.byteLength,
+				filePos: block.dataFilePos,
+				isKeyFrame: block.isKeyFrame,
+			}];
+		}
+
 		// https://www.matroska.org/technical/notes.html#block-lacing
 
-		const expandedBlocks: ClusterBlock[] = [];
+		const slice = FileSlice.tempFromBytes(block.data);
+		if (slice.length === 0) {
+			throw new Error('Invalid laced block: no data.');
+		}
 
-		for (const originalBlock of blocks) {
-			if (originalBlock.lacing === BlockLacing.None) {
-				expandedBlocks.push(originalBlock);
-				continue;
-			}
+		const frameSizes: number[] = [];
+		const frameCount = readU8(slice) + 1;
 
-			// Content encodings apply to each frame, excluding the lacing data, so the frames get decoded lazily later
-			const slice = FileSlice.tempFromBytes(originalBlock.data);
-			if (slice.length === 0) {
-				throw new Error('Invalid laced block: no data.');
-			}
+		switch (block.lacing) {
+			case BlockLacing.Xiph: {
+				let totalUsedSize = 0;
 
-			const frameSizes: number[] = [];
-			const frameCount = readU8(slice) + 1;
+				// Xiph lacing, just like in Ogg
+				for (let i = 0; i < frameCount - 1; i++) {
+					let frameSize = 0;
 
-			switch (originalBlock.lacing) {
-				case BlockLacing.Xiph: {
-					let totalUsedSize = 0;
+					while (slice.bufferPos < slice.length) {
+						const value = readU8(slice);
+						frameSize += value;
 
-					// Xiph lacing, just like in Ogg
-					for (let i = 0; i < frameCount - 1; i++) {
-						let frameSize = 0;
+						if (value < 255) {
+							frameSizes.push(frameSize);
+							totalUsedSize += frameSize;
 
-						while (slice.bufferPos < slice.length) {
-							const value = readU8(slice);
-							frameSize += value;
-
-							if (value < 255) {
-								frameSizes.push(frameSize);
-								totalUsedSize += frameSize;
-
-								break;
-							}
+							break;
 						}
 					}
+				}
 
-					// Compute the last frame's size from whatever's left
-					frameSizes.push(slice.length - (slice.bufferPos + totalUsedSize));
-				}; break;
+				// Compute the last frame's size from whatever's left
+				frameSizes.push(slice.length - (slice.bufferPos + totalUsedSize));
+			}; break;
 
-				case BlockLacing.FixedSize: {
-					// Fixed size lacing: all frames have same size
-					const totalDataSize = slice.length - 1; // Minus the frame count byte
-					const frameSize = Math.floor(totalDataSize / frameCount);
+			case BlockLacing.FixedSize: {
+				// Fixed size lacing: all frames have same size
+				const totalDataSize = slice.length - 1; // Minus the frame count byte
+				const frameSize = Math.floor(totalDataSize / frameCount);
 
-					for (let i = 0; i < frameCount; i++) {
-						frameSizes.push(frameSize);
-					}
-				}; break;
+				for (let i = 0; i < frameCount; i++) {
+					frameSizes.push(frameSize);
+				}
+			}; break;
 
-				case BlockLacing.Ebml: {
-					if (frameCount === 1) {
-						// The only frame is also the last one, whose size is never coded
-						frameSizes.push(slice.length - slice.bufferPos);
-						break;
-					}
+			case BlockLacing.Ebml: {
+				if (frameCount === 1) {
+					// The only frame is also the last one, whose size is never coded
+					frameSizes.push(slice.length - slice.bufferPos);
+					break;
+				}
 
-					// EBML lacing: first size absolute, subsequent ones are coded as signed differences from the last
-					const firstResult = readVarInt(slice);
-					if (firstResult === null) {
+				// EBML lacing: first size absolute, subsequent ones are coded as signed differences from the last
+				const firstResult = readVarInt(slice);
+				if (firstResult === null) {
+					throw new Error('Invalid EBML lacing: bad frame size.');
+				}
+
+				let currentSize = firstResult;
+				frameSizes.push(currentSize);
+
+				let totalUsedSize = currentSize;
+
+				for (let i = 1; i < frameCount - 1; i++) {
+					const startPos = slice.bufferPos;
+					const diffResult = readVarInt(slice);
+					if (diffResult === null) {
 						throw new Error('Invalid EBML lacing: bad frame size.');
 					}
 
-					let currentSize = firstResult;
+					const unsignedDiff = diffResult;
+					const width = slice.bufferPos - startPos;
+					const bias = (1 << (width * 7 - 1)) - 1; // Typo-corrected version of 2^((7*n)-1)^-1
+					const diff = unsignedDiff - bias;
+
+					currentSize += diff;
 					frameSizes.push(currentSize);
 
-					let totalUsedSize = currentSize;
+					totalUsedSize += currentSize;
+				}
 
-					for (let i = 1; i < frameCount - 1; i++) {
-						const startPos = slice.bufferPos;
-						const diffResult = readVarInt(slice);
-						if (diffResult === null) {
-							throw new Error('Invalid EBML lacing: bad frame size.');
-						}
+				// Compute the last frame's size from whatever's left
+				frameSizes.push(slice.length - (slice.bufferPos + totalUsedSize));
+			}; break;
 
-						const unsignedDiff = diffResult;
-						const width = slice.bufferPos - startPos;
-						const bias = (1 << (width * 7 - 1)) - 1; // Typo-corrected version of 2^((7*n)-1)^-1
-						const diff = unsignedDiff - bias;
-
-						currentSize += diff;
-						frameSizes.push(currentSize);
-
-						totalUsedSize += currentSize;
-					}
-
-					// Compute the last frame's size from whatever's left
-					frameSizes.push(slice.length - (slice.bufferPos + totalUsedSize));
-				}; break;
-
-				default: assert(false);
-			}
-
-			// Every frame must hold actual data; this also catches frame sizes that exceed the block
-			if (frameSizes.length !== frameCount || frameSizes.some(x => x <= 0)) {
-				throw new Error('Invalid block lacing: frame sizes don\'t match the block.');
-			}
-
-			const blockDuration = originalBlock.duration || Math.round(frameCount * (track.defaultDuration ?? 0));
-
-			// Now, let's replace the block with one block per frame
-			for (let i = 0; i < frameCount; i++) {
-				const frameSize = frameSizes[i]!;
-				const frameData = readBytes(slice, frameSize);
-
-				// Distribute timestamps evenly across the block duration while staying on the tick grid
-				const frameStart = Math.floor(blockDuration * i / frameCount);
-				const frameEnd = Math.floor(blockDuration * (i + 1) / frameCount);
-
-				expandedBlocks.push({
-					timestamp: originalBlock.timestamp + frameStart,
-					duration: frameEnd - frameStart,
-					isKeyFrame: originalBlock.isKeyFrame,
-					data: frameData,
-					lacing: BlockLacing.None,
-					decoded: originalBlock.decoded,
-					postProcessed: false,
-					mainAdditional: originalBlock.mainAdditional,
-				});
-			}
+			default: assert(false);
 		}
 
-		return expandedBlocks;
+		// Every frame must hold actual data; this also catches frame sizes that exceed the block
+		if (frameSizes.length !== frameCount || frameSizes.some(x => x <= 0)) {
+			throw new Error('Invalid block lacing: frame sizes don\'t match the block.');
+		}
+
+		// The frames follow the lacing header back to back
+		const frames: BlockFrame[] = [];
+		let offset = slice.bufferPos;
+		for (const frameSize of frameSizes) {
+			frames.push({
+				offset,
+				size: frameSize,
+				filePos: block.dataFilePos + offset,
+				isKeyFrame: block.isKeyFrame,
+			});
+			offset += frameSize;
+		}
+
+		return frames;
 	}
 
 	async loadSegmentMetadata(segment: Segment) {
@@ -1815,20 +1796,21 @@ export class MatroskaDemuxer extends Demuxer {
 				const relativeTimestamp = readI16Be(blockSlice);
 
 				const flags = readU8(blockSlice);
-				const lacing = (flags >> 1) & 0x3 as BlockLacing; // If the block is laced, we'll expand it later
+				const lacing = (flags >> 1) & 0x3 as BlockLacing; // If the block is laced, we'll index its frames later
 
 				const isKeyFrame = !!(flags & 0x80);
+				const dataFilePos = blockSlice.filePos;
 				const blockData = readBytes(blockSlice, blockSlice.remainingLength);
-				const hasDecodingInstructions = trackData.track.decodingInstructions.length > 0;
 
 				trackData.blocks.push({
 					timestamp: relativeTimestamp, // We'll add the cluster's timestamp to this later
 					duration: 0, // Will set later
 					isKeyFrame,
 					data: blockData,
+					dataFilePos,
 					lacing,
-					decoded: !hasDecodingInstructions,
-					postProcessed: false,
+					frames: [], // Will set later
+					processed: false,
 					mainAdditional: null,
 				});
 			}; break;
@@ -1855,19 +1837,20 @@ export class MatroskaDemuxer extends Demuxer {
 				const relativeTimestamp = readI16Be(blockSlice);
 
 				const flags = readU8(blockSlice);
-				const lacing = (flags >> 1) & 0x3 as BlockLacing; // If the block is laced, we'll expand it later
+				const lacing = (flags >> 1) & 0x3 as BlockLacing; // If the block is laced, we'll index its frames later
 
+				const dataFilePos = blockSlice.filePos;
 				const blockData = readBytes(blockSlice, blockSlice.remainingLength);
-				const hasDecodingInstructions = trackData.track.decodingInstructions.length > 0;
 
 				this.currentBlock = {
 					timestamp: relativeTimestamp, // We'll add the cluster's timestamp to this later
 					duration: 0, // Will set later
 					isKeyFrame: true,
 					data: blockData,
+					dataFilePos,
 					lacing,
-					decoded: !hasDecodingInstructions,
-					postProcessed: false,
+					frames: [], // Will set later
+					processed: false,
 					mainAdditional: null,
 				};
 				trackData.blocks.push(this.currentBlock);
@@ -2276,6 +2259,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 	packetToClusterLocation = new WeakMap<EncodedPacket, {
 		cluster: Cluster;
 		blockIndex: number;
+		frameIndex: number;
 	}>();
 
 	constructor(public internalTrack: InternalTrack) {}
@@ -2356,7 +2340,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 	}
 
 	async getFirstPacket(options: PacketRetrievalOptions) {
-		return this.performClusterLookup(
+		return this.doPacketLookup(
 			null,
 			(cluster) => {
 				const trackData = cluster.trackData.get(this.internalTrack.id);
@@ -2374,6 +2358,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			},
 			-Infinity, // Use -Infinity as a search timestamp to avoid using the cues
 			Infinity,
+			() => 0,
 			options,
 		);
 	}
@@ -2389,7 +2374,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 	async getPacket(timestamp: number, options: PacketRetrievalOptions) {
 		const timestampInTimescale = this.intoTimescale(timestamp);
 
-		return this.performClusterLookup(
+		return this.doPacketLookup(
 			null,
 			(cluster) => {
 				const trackData = cluster.trackData.get(this.internalTrack.id);
@@ -2410,6 +2395,14 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			},
 			timestampInTimescale,
 			timestampInTimescale,
+			(block) => {
+				let frameIndex = block.frames.length - 1;
+				while (frameIndex > 0 && getBlockFrameTimestamp(block, frameIndex) > timestampInTimescale) {
+					frameIndex--;
+				}
+
+				return frameIndex;
+			},
 			options,
 		);
 	}
@@ -2420,7 +2413,14 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			throw new Error('Packet was not created from this track.');
 		}
 
-		return this.performClusterLookup(
+		const { cluster, blockIndex, frameIndex } = locationInCluster;
+		const block = cluster.trackData.get(this.internalTrack.id)!.blocks[blockIndex]!;
+		if (frameIndex + 1 < block.frames.length) {
+			// The block has more frames, so simply take the next one
+			return this.fetchPacketInCluster(cluster, blockIndex, () => frameIndex + 1, options);
+		}
+
+		return this.doPacketLookup(
 			locationInCluster.cluster,
 			(cluster) => {
 				if (cluster === locationInCluster.cluster) {
@@ -2449,6 +2449,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			},
 			-Infinity, // Use -Infinity as a search timestamp to avoid using the cues
 			Infinity,
+			() => 0,
 			options,
 		);
 	}
@@ -2456,7 +2457,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 	async getKeyPacket(timestamp: number, options: PacketRetrievalOptions) {
 		const timestampInTimescale = this.intoTimescale(timestamp);
 
-		return this.performClusterLookup(
+		return this.doPacketLookup(
 			null,
 			(cluster) => {
 				const trackData = cluster.trackData.get(this.internalTrack.id);
@@ -2476,6 +2477,16 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			},
 			timestampInTimescale,
 			timestampInTimescale,
+			(block) => {
+				for (let i = block.frames.length - 1; i > 0; i--) {
+					if (block.frames[i]!.isKeyFrame && getBlockFrameTimestamp(block, i) <= timestampInTimescale) {
+						return i;
+					}
+				}
+
+				// The block's first key frame may start after the timestamp, which is rare enough to just accept
+				return block.frames.findIndex(x => x.isKeyFrame);
+			},
 			options,
 			true,
 		);
@@ -2487,7 +2498,15 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			throw new Error('Packet was not created from this track.');
 		}
 
-		return this.performClusterLookup(
+		const { cluster, blockIndex, frameIndex } = locationInCluster;
+		const block = cluster.trackData.get(this.internalTrack.id)!.blocks[blockIndex]!;
+		const nextKeyFrameIndex = block.frames.findIndex((x, i) => i > frameIndex && x.isKeyFrame);
+		if (nextKeyFrameIndex !== -1) {
+			// The block has another key frame, so simply take that one
+			return this.fetchPacketInCluster(cluster, blockIndex, () => nextKeyFrameIndex, options);
+		}
+
+		return this.doPacketLookup(
 			locationInCluster.cluster,
 			(cluster) => {
 				if (cluster === locationInCluster.cluster) {
@@ -2504,7 +2523,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 					}
 				} else {
 					const trackData = cluster.trackData.get(this.internalTrack.id);
-					if (trackData && trackData.firstKeyFrameTimestamp !== null) {
+					if (trackData && trackData.hasKeyFrame) {
 						const keyFrameIndex = trackData.blocks.findIndex(x => x.isKeyFrame);
 						assert(keyFrameIndex !== -1); // There must be one
 
@@ -2522,82 +2541,199 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			},
 			-Infinity, // Use -Infinity as a search timestamp to avoid using the cues
 			Infinity,
+			block => block.frames.findIndex(x => x.isKeyFrame),
 			options,
 		);
 	}
 
-	private async fetchPacketInCluster(cluster: Cluster, blockIndex: number, options: PacketRetrievalOptions) {
-		if (blockIndex === -1) {
-			return null;
-		}
+	private async doPacketLookup(
+		startCluster: Cluster | null,
+		getMatchInCluster: (cluster: Cluster) => { blockIndex: number; correctBlockFound: boolean },
+		searchTimestamp: number,
+		latestTimestamp: number,
+		getFrameIndex: (block: ClusterBlock) => number,
+		options: PacketRetrievalOptions,
+		requireKeyFrame = false,
+	) {
+		const location = await this.performClusterLookup(
+			startCluster,
+			getMatchInCluster,
+			searchTimestamp,
+			latestTimestamp,
+			requireKeyFrame,
+		);
+		return location && this.fetchPacketInCluster(location.cluster, location.blockIndex, getFrameIndex, options);
+	}
 
+	private async fetchPacketInCluster(
+		cluster: Cluster,
+		blockIndex: number,
+		// Gets called once the block's duration is final, since the timing of its frames depends on it
+		getFrameIndex: (block: ClusterBlock) => number,
+		options: PacketRetrievalOptions,
+	) {
 		const trackData = cluster.trackData.get(this.internalTrack.id)!;
 		const block = trackData.blocks[blockIndex];
 		assert(block);
 
-		// Perform lazy decoding if needed
-		if (!block.decoded) {
-			block.data = this.internalTrack.demuxer.decodeBlockData(this.internalTrack, block.data);
-			block.decoded = true;
+		const { demuxer, decodingInstructions, info } = this.internalTrack;
+		const isProres = info?.codec === 'prores';
+
+		if (!block.processed && (decodingInstructions.length > 0 || isProres)) {
+			// Content encodings and codec-specific processing apply to each frame individually, so we process the
+			// frames one by one and stitch them back together
+			const frameDatas = block.frames.map((frame) => {
+				let frameData = block.data.subarray(frame.offset, frame.offset + frame.size);
+
+				if (decodingInstructions.length > 0) {
+					frameData = demuxer.decodeBlockData(this.internalTrack, frameData);
+				}
+
+				if (isProres) {
+					// For some reason, ProRes packets are stored in Matroska without the frame container atom. FFmpeg
+					// cites the "Matroska spec" but the actual spec says nothing about this.
+
+					const hasFrameContainer = frameData.length >= 8
+						&& frameData[4] === 105 // 'i'
+						&& frameData[5] === 99 // 'c'
+						&& frameData[6] === 112 // 'p'
+						&& frameData[7] === 102; // 'f'
+
+					if (!hasFrameContainer) {
+						// Wrap the frame in a frame container
+						const newData = new Uint8Array(frameData.length + 8);
+						const newDataView = toDataView(newData);
+
+						newDataView.setUint32(0, newData.length, false);
+						newData[4] = 105; // 'i'
+						newData[5] = 99; // 'c'
+						newData[6] = 112; // 'p'
+						newData[7] = 102; // 'f'
+						newData.set(frameData, 8);
+						frameData = newData;
+					}
+				}
+
+				return frameData;
+			});
+
+			let offset = 0;
+			for (let i = 0; i < frameDatas.length; i++) {
+				block.frames[i]!.offset = offset;
+				block.frames[i]!.size = frameDatas[i]!.byteLength;
+				offset += frameDatas[i]!.byteLength;
+			}
+
+			if (frameDatas.length === 1) {
+				block.data = frameDatas[0]!;
+			} else {
+				block.data = new Uint8Array(offset);
+				for (let i = 0; i < frameDatas.length; i++) {
+					block.data.set(frameDatas[i]!, block.frames[i]!.offset);
+				}
+			}
 		}
 
-		if (!block.postProcessed) {
-			if (this.internalTrack.info?.codec === 'prores') {
-				// For some reason, ProRes packets are stored in Matroska without the frame container atom. FFmpeg cites
-				// the "Matroska spec" but the actual spec says nothing about this.
+		block.processed = true;
 
-				const hasFrameContainer = block.data.length >= 8
-					&& block.data[4] === 105 // 'i'
-					&& block.data[5] === 99 // 'c'
-					&& block.data[6] === 112 // 'p'
-					&& block.data[7] === 102; // 'f'
+		if (
+			!trackData.lastBlockDurationResolved
+			&& block.duration === 0
+			&& blockIndex === last(trackData.presentationTimestamps)!.blockIndex
+		) {
+			// The last block has no duration of its own, so it lasts until the track's next packet, which lives in a
+			// later cluster
+			const nextLocation = await this.performClusterLookup(
+				cluster,
+				(otherCluster) => {
+					if (otherCluster !== cluster && otherCluster.trackData.has(this.internalTrack.id)) {
+						return {
+							blockIndex: 0,
+							correctBlockFound: true,
+						};
+					}
 
-				if (!hasFrameContainer) {
-					// Wrap the frame in a frame container
-					const newData = new Uint8Array(block.data.length + 8);
-					const newDataView = toDataView(newData);
+					return {
+						blockIndex: -1,
+						correctBlockFound: false,
+					};
+				},
+				-Infinity, // Use -Infinity as a search timestamp to avoid using the cues
+				Infinity,
+			);
 
-					newDataView.setUint32(0, newData.length, false);
-					newData[4] = 105; // 'i'
-					newData[5] = 99; // 'c'
-					newData[6] = 112; // 'p'
-					newData[7] = 102; // 'f'
-					newData.set(block.data, 8);
-					block.data = newData;
+			if (nextLocation) {
+				const nextTimestamp = nextLocation.cluster.trackData.get(this.internalTrack.id)!.startTimestamp;
+				if (nextTimestamp > block.timestamp) {
+					block.duration = nextTimestamp - block.timestamp;
+					trackData.endTimestamp = nextTimestamp;
+				}
+			} else if (info?.type === 'audio' && info.codec) {
+				// Nothing comes after the track's last block, so let's compute the packet's duration from its contents
+				const decoderConfig: AudioDecoderConfig = {
+					codec: extractAudioCodecString(info),
+					numberOfChannels: info.numberOfChannels,
+					sampleRate: info.sampleRate,
+					description: info.codecDescription ?? undefined,
+				};
+
+				try {
+					let durationInSeconds = 0;
+					let previousData: Uint8Array | null = null;
+					for (const frame of block.frames) {
+						const frameData = block.data.subarray(frame.offset, frame.offset + frame.size);
+						durationInSeconds += getAudioPacketDuration(info.codec, decoderConfig, frameData, previousData);
+						previousData = frameData;
+					}
+
+					block.duration = Math.round(this.internalTrack.segment.timestampFactor * durationInSeconds);
+					trackData.endTimestamp = block.timestamp + block.duration;
+				} catch {
+					// Frames we can't make sense of keep a duration of zero, which beats not being able to read them
 				}
 			}
 
-			block.postProcessed = true;
+			trackData.lastBlockDurationResolved = true;
 		}
 
-		const data = options.metadataOnly ? PLACEHOLDER_DATA : block.data;
+		const frameIndex = getFrameIndex(block);
+		const frame = block.frames[frameIndex];
+		assert(frame);
+
+		const frameData = block.data.subarray(frame.offset, frame.offset + frame.size);
+		const data = options.metadataOnly ? PLACEHOLDER_DATA : frameData;
 
 		const { codecDelay, segment } = this.internalTrack;
-		const timestamp = (block.timestamp - codecDelay) / segment.timestampFactor;
-		const duration = block.duration / segment.timestampFactor;
+		const frameTimestamp = getBlockFrameTimestamp(block, frameIndex);
+		const timestamp = (frameTimestamp - codecDelay) / segment.timestampFactor;
+		const duration = (getBlockFrameTimestamp(block, frameIndex + 1) - frameTimestamp) / segment.timestampFactor;
 
 		const sideData: EncodedPacketSideData = {};
-		if (block.mainAdditional && this.internalTrack.info?.type === 'video' && this.internalTrack.info.alphaMode) {
+		if (block.mainAdditional && info?.type === 'video' && info.alphaMode) {
 			sideData.alpha = options.metadataOnly ? PLACEHOLDER_DATA : block.mainAdditional;
 			sideData.alphaByteLength = block.mainAdditional.byteLength;
 		}
 
 		const packet = new EncodedPacket(
 			data,
-			block.isKeyFrame ? 'key' : 'delta',
+			frame.isKeyFrame ? 'key' : 'delta',
 			timestamp,
 			duration,
-			cluster.dataStartPos + blockIndex,
-			block.data.byteLength,
+			frame.filePos, // Makes for a unique sequence number
+			frameData.byteLength,
 			sideData,
 		);
 
-		this.packetToClusterLocation.set(packet, { cluster, blockIndex });
+		this.packetToClusterLocation.set(packet, {
+			cluster,
+			blockIndex,
+			frameIndex,
+		});
 
 		return packet;
 	}
 
-	/** Looks for a packet in the clusters while trying to load as few clusters as possible to retrieve it. */
+	/** Looks for a block in the clusters while trying to load as few clusters as possible to retrieve it. */
 	private async performClusterLookup(
 		// The cluster where we start looking
 		startCluster: Cluster | null,
@@ -2607,10 +2743,9 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 		searchTimestamp: number,
 		// The timestamp for which we know the correct block will not come after it
 		latestTimestamp: number,
-		options: PacketRetrievalOptions,
 		// Whether the match must be a key frame, so that position cache entries without one can be skipped
 		requireKeyFrame = false,
-	): Promise<EncodedPacket | null> {
+	): Promise<{ cluster: Cluster; blockIndex: number } | null> {
 		const { demuxer, segment, cuePoints, clusterPositionCache } = this.internalTrack;
 
 		let bestCluster: Cluster | null = null;
@@ -2620,7 +2755,10 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			const { blockIndex, correctBlockFound } = getMatchInCluster(startCluster);
 
 			if (correctBlockFound) {
-				return this.fetchPacketInCluster(startCluster, blockIndex, options);
+				return {
+					cluster: startCluster,
+					blockIndex,
+				};
 			}
 
 			if (blockIndex !== -1) {
@@ -2745,7 +2883,10 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 
 					const { blockIndex, correctBlockFound } = getMatchInCluster(currentCluster);
 					if (correctBlockFound) {
-						return this.fetchPacketInCluster(currentCluster, blockIndex, options);
+						return {
+							cluster: currentCluster,
+							blockIndex,
+						};
 					}
 
 					if (blockIndex !== -1) {
@@ -2790,12 +2931,20 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 
 		if (bestCluster) {
 			// If we finished looping but didn't find a perfect match, still return the best match we found
-			return this.fetchPacketInCluster(bestCluster, bestBlockIndex, options);
+			return {
+				cluster: bestCluster,
+				blockIndex: bestBlockIndex,
+			};
 		}
 
 		return null;
 	}
 }
+
+const getBlockFrameTimestamp = (block: ClusterBlock, frameIndex: number) => {
+	// Distribute the frames evenly across the block's duration while staying on the tick grid
+	return block.timestamp + Math.floor(block.duration * frameIndex / block.frames.length);
+};
 
 class MatroskaVideoTrackBacking extends MatroskaTrackBacking implements InputVideoTrackBacking {
 	declare internalTrack: InternalVideoTrack;

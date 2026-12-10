@@ -1307,6 +1307,36 @@ test('Decode timeline with open GOPs, fragmented MP4', async () => {
 	);
 });
 
+const keyFramesOnlyPackets: [PacketType, number][] = [
+	['key', 0],
+	['key', 0.3],
+	['key', 0.4],
+	['key', 0.5],
+	['key', 0.6],
+];
+
+test('Decode timeline with key frames only and a held frame, regular MP4', async () => {
+	await testDecodeTimeline(
+		new Mp4OutputFormat(),
+		keyFramesOnlyPackets,
+		[0, 0.3, 0.4, 0.5, 0.6],
+		// The held frame's long duration doesn't carry over to the frames after it
+		[0.3, 0.1, 0.1, 0.1, 0.1],
+	);
+});
+
+test('Decode timeline with key frames only and a held frame, fragmented MP4', async () => {
+	await testDecodeTimeline(
+		new Mp4OutputFormat({
+			fastStart: 'fragmented',
+			minimumFragmentDuration: 0,
+		}),
+		keyFramesOnlyPackets,
+		[0, 0.3, 0.4, 0.5, 0.6],
+		[0.3, 0.1, 0.1, 0.1, 0.1],
+	);
+});
+
 const testDecodeTimeline = async (
 	format: Mp4OutputFormat,
 	packets: [PacketType, number][],
@@ -1356,20 +1386,23 @@ const readSampleTimings = (bytes: Uint8Array) => {
 			durations.push(...Array<number>(sampleCount).fill(sampleDelta));
 		}
 
-		const ctts = toDataView(findBoxes(bytes, 'ctts')[0]!);
-		const cttsEntryCount = ctts.getUint32(4);
 		const compositionOffsets: number[] = [];
-		for (let i = 0; i < cttsEntryCount; i++) {
-			const sampleCount = ctts.getUint32(8 + 8 * i);
-			const sampleOffset = ctts.getInt32(12 + 8 * i);
-			compositionOffsets.push(...Array<number>(sampleCount).fill(sampleOffset));
+		const cttsBox = findBoxes(bytes, 'ctts')[0];
+		if (cttsBox) {
+			const ctts = toDataView(cttsBox);
+			const cttsEntryCount = ctts.getUint32(4);
+			for (let i = 0; i < cttsEntryCount; i++) {
+				const sampleCount = ctts.getUint32(8 + 8 * i);
+				const sampleOffset = ctts.getInt32(12 + 8 * i);
+				compositionOffsets.push(...Array<number>(sampleCount).fill(sampleOffset));
+			}
 		}
 
 		let decodeTimestamp = 0;
 		for (let i = 0; i < durations.length; i++) {
 			samples.push({
 				decodeTimestamp: decodeTimestamp / timescale,
-				timestamp: (decodeTimestamp + compositionOffsets[i]!) / timescale,
+				timestamp: (decodeTimestamp + (compositionOffsets[i] ?? 0)) / timescale,
 				duration: durations[i]! / timescale,
 			});
 			decodeTimestamp += durations[i]!;
