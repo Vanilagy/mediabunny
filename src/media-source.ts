@@ -2545,10 +2545,22 @@ class AudioEncoderWrapper {
 					);
 				}
 
-				const primingShiftInSamples = await detectAudioEncoderPrimingShift(
-					this.encodingConfig.codec,
-					encoderConfig.codec,
-				);
+				let primingShiftInSamples = 0;
+				try {
+					primingShiftInSamples = await detectAudioEncoderPrimingShift(
+						this.encodingConfig.codec,
+						encoderConfig.codec,
+					);
+				} catch (error) {
+					// Some environments can encode a codec but not decode it, so we'd rather go on without any shift
+					// than fail entirely.
+					Logging._error(
+						`Couldn't detect the encoder priming delay for ${encoderConfig.codec}.`
+						+ ` The encoded audio may be slightly out of sync.`,
+						error,
+					);
+				}
+
 				const primingShift = primingShiftInSamples / encoderConfig.sampleRate;
 				let opusPreSkip = 0; // In seconds
 
@@ -2868,7 +2880,9 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 
 			await encoder.flush();
 
-			if (codecError) throw codecError;
+			if (codecError) {
+				throw codecError;
+			}
 		} catch (error) {
 			throw codecError ?? error;
 		} finally {
@@ -2882,6 +2896,10 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 		fixAudioDecoderConfig(codec, encoderConfig, primingDecoderConfig);
 
 		const decodeWithWebCodecs = async () => {
+			if (typeof AudioDecoder === 'undefined') {
+				throw new Error(missingWebCodecsClassMessage('AudioDecoder'));
+			}
+
 			const decoder = new AudioDecoder({
 				output: (audioData) => {
 					try {
@@ -2902,7 +2920,9 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 					decoder.decode(chunk);
 				}
 				await decoder.flush();
-				if (codecError) throw codecError;
+				if (codecError) {
+					throw codecError;
+				}
 				assert(peakIndex !== null);
 			} finally {
 				if (decoder.state !== 'closed') {
@@ -2915,11 +2935,12 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 			await decodeWithWebCodecs();
 		} catch (error) {
 			const decoderError = codecError ?? error;
-			if (codecString !== 'mp4a.40.2' || typeof OfflineAudioContext === 'undefined') {
+			if (codec !== 'aac' || typeof OfflineAudioContext === 'undefined') {
 				throw decoderError;
 			}
 
 			try {
+				// Build a mini synthetic ADTS file so we can give it to the browser for decoding
 				const adts = wrapAacPrimingProbeInAdts(chunks, primingDecoderConfig);
 				const context = new OfflineAudioContext(numberOfChannels, 1, sampleRate);
 				const buffer = await context.decodeAudioData(adts);
@@ -2949,19 +2970,20 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 
 const wrapAacPrimingProbeInAdts = (chunks: EncodedAudioChunk[], config: AudioDecoderConfig) => {
 	assert(config.description);
+
 	const aacConfig = parseAacAudioSpecificConfig(toUint8Array(config.description));
-	assert(aacConfig.coreObjectType === 2 && aacConfig.frequencyIndex < 13 && aacConfig.channelConfiguration === 1);
 	const { header, bitstream } = buildAdtsHeaderTemplate(aacConfig);
 	const bytes = new Uint8Array(chunks.reduce((size, chunk) => size + header.byteLength + chunk.byteLength, 0));
 	let offset = 0;
+
 	for (const chunk of chunks) {
 		const frameLength = header.byteLength + chunk.byteLength;
-		assert(frameLength <= 0x1fff);
 		writeAdtsFrameLength(bitstream, frameLength);
 		bytes.set(header, offset);
 		chunk.copyTo(bytes.subarray(offset + header.byteLength, offset + frameLength));
 		offset += frameLength;
 	}
+
 	return bytes.buffer;
 };
 
