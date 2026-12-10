@@ -1538,12 +1538,12 @@ test('Zero-duration frames are kept when transcoding', async () => {
 		formats: ALL_FORMATS,
 	});
 
-	// This frame closes its cluster and the file lacks a default duration, so it is left with a duration of zero
+	// This frame ends the file and the file lacks a default duration, so it is left with a duration of zero
 	const inputTrack = await input.getPrimaryVideoTrack();
 	assert(inputTrack);
-	const zeroDurationPacket = await new EncodedPacketSink(inputTrack).getPacket(4.81);
+	const zeroDurationPacket = await new EncodedPacketSink(inputTrack).getPacket(35.196);
 	assert(zeroDurationPacket);
-	expect(zeroDurationPacket.timestamp).toBe(4.81);
+	expect(zeroDurationPacket.timestamp).toBe(35.196);
 	expect(zeroDurationPacket.duration).toBe(0);
 
 	const output = new Output({
@@ -1556,7 +1556,7 @@ test('Zero-duration frames are kept when transcoding', async () => {
 		output,
 		video: { forceTranscode: true },
 		audio: { discard: true },
-		trim: { start: 4.5, end: 5 },
+		trim: { start: 35, end: 35.5 },
 		showWarnings: false,
 	});
 	await conversion.execute();
@@ -1575,7 +1575,7 @@ test('Zero-duration frames are kept when transcoding', async () => {
 
 	// The frame overlapping the trim start, the five frames following it, and the zero-duration frame
 	expect(timestamps).toHaveLength(7);
-	expect(timestamps.at(-1)).toBeCloseTo(4.81 - 4.5, 3);
+	expect(timestamps.at(-1)).toBeCloseTo(35.196 - 35, 3);
 });
 
 test('Packet copy, trim, Ogg, forced', async () => {

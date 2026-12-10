@@ -362,6 +362,35 @@ test('Default duration of the last block', async () => {
 	expect(packet!.duration).toBe(0.021);
 });
 
+test('Duration of a cluster\'s last block from the next cluster with the track', async () => {
+	using input = new Input({
+		source: new BufferSource(matroska(
+			info(),
+			tracks(
+				audioTrack(1, 'A_MPEG/L3', uintElement(EBMLId.DefaultDuration, 21_333_333)),
+				audioTrack(2, 'A_MPEG/L3'),
+			),
+			cluster(0, simpleBlock(1, 0, 0x80), simpleBlock(1, 40, 0x80), simpleBlock(2, 0, 0x80)),
+			cluster(100, simpleBlock(2, 0, 0x80)),
+			cluster(200, simpleBlock(1, 0, 0x80), simpleBlock(1, 40, 0x80)),
+		)),
+		formats: ALL_FORMATS,
+	});
+	const sink = new EncodedPacketSink((await input.getAudioTracks())[0]!);
+
+	const lookedUpPacket = await sink.getPacket(0.1);
+	expect(lookedUpPacket!.timestamp).toBe(0.04);
+	expect(lookedUpPacket!.duration).toBe(0.16);
+
+	const durations: number[] = [];
+	for await (const packet of sink.packets()) {
+		durations.push(packet.duration);
+	}
+
+	// Only the very last block has no next packet, so it keeps the default duration
+	expect(durations).toEqual([0.04, 0.16, 0.04, 0.021]);
+});
+
 test('Laced frames with a fractional default duration', async () => {
 	using input = new Input({
 		source: new BufferSource(matroska(
@@ -413,6 +442,48 @@ test('Laced frames with a fractional default duration', async () => {
 		{ length: FRAMES_PER_BLOCK * blockCount },
 		(_, i) => [21, 21, 22][i % FRAMES_PER_BLOCK]! / 1000,
 	));
+});
+
+test('Laced frames of a cluster\'s last block without a duration', async () => {
+	using input = new Input({
+		source: new BufferSource(matroska(
+			info(),
+			tracks(audioTrack(
+				1,
+				'A_OPUS',
+				element(
+					EBMLId.Audio,
+					uintElement(EBMLId.Channels, 2),
+					floatElement(EBMLId.SamplingFrequency, 48000),
+				),
+			)),
+			...[0, 240, 480].map(timestamp => cluster(
+				timestamp,
+				...[0, 120].map(blockTimestamp => simpleBlock(
+					1,
+					blockTimestamp,
+					0x84, // Key frame, fixed-size lacing
+					[5, ...Array.from({ length: 6 }, () => [0xfc, 0, 0, 0]).flat()], // 20 ms Opus frames
+				)),
+			)),
+		)),
+		formats: ALL_FORMATS,
+	});
+	const sink = new EncodedPacketSink((await input.getPrimaryAudioTrack())!);
+
+	const timestamps: number[] = [];
+	const durations: number[] = [];
+	for await (const packet of sink.packets()) {
+		timestamps.push(packet.timestamp);
+		durations.push(packet.duration);
+
+		const seekedPacket = await sink.getPacket(packet.timestamp);
+		expect(seekedPacket!.sequenceNumber).toBe(packet.sequenceNumber);
+	}
+
+	// The very last block has nothing after it to take its duration from, so its frames say how long they are
+	expect(timestamps).toEqual(Array.from({ length: 36 }, (_, i) => 20 * i / 1000));
+	expect(durations).toEqual(Array.from({ length: 36 }, () => 0.02));
 });
 
 test('AV1 codec info from CodecPrivate', async () => {
