@@ -6,7 +6,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { buildAacAudioSpecificConfig, parseAacAudioSpecificConfig } from '../shared/aac-misc';
+import {
+	buildAacAudioSpecificConfig,
+	buildAdtsHeaderTemplate,
+	parseAacAudioSpecificConfig,
+	writeAdtsFrameLength,
+} from '../shared/aac-misc';
 import {
 	AUDIO_CODECS,
 	AudioCodec,
@@ -2830,25 +2835,15 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 				codecError ??= error;
 			},
 		});
-		const decoder = new AudioDecoder({
-			output: (audioData) => {
-				const values = new Float32Array(audioData.numberOfFrames);
-				audioData.copyTo(values, { planeIndex: 0, format });
-				audioData.close();
-
-				for (let i = 0; i < values.length; i++) {
-					if (values[i]! > peakValue) {
-						peakValue = values[i]!;
-						peakIndex = decodedFrames + i;
-					}
+		const findPeak = (values: Float32Array) => {
+			for (let i = 0; i < values.length; i++) {
+				if (values[i]! > peakValue) {
+					peakValue = values[i]!;
+					peakIndex = decodedFrames + i;
 				}
-
-				decodedFrames += values.length;
-			},
-			error: (error) => {
-				codecError ??= error;
-			},
-		});
+			}
+			decodedFrames += values.length;
+		};
 
 		try {
 			encoder.configure(encoderConfig);
@@ -2873,23 +2868,68 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 
 			await encoder.flush();
 
-			assert(decoderConfig);
-			fixAudioDecoderConfig(codec, encoderConfig, decoderConfig);
-
-			decoder.configure(decoderConfig);
-			for (const chunk of chunks) {
-				decoder.decode(chunk);
-			}
-
-			await decoder.flush();
+			if (codecError) throw codecError;
 		} catch (error) {
 			throw codecError ?? error;
 		} finally {
 			if (encoder.state !== 'closed') {
 				encoder.close();
 			}
-			if (decoder.state !== 'closed') {
-				decoder.close();
+		}
+
+		assert(decoderConfig && chunks.length > 0);
+		const primingDecoderConfig = decoderConfig;
+		fixAudioDecoderConfig(codec, encoderConfig, primingDecoderConfig);
+
+		const decodeWithWebCodecs = async () => {
+			const decoder = new AudioDecoder({
+				output: (audioData) => {
+					try {
+						const values = new Float32Array(audioData.numberOfFrames);
+						audioData.copyTo(values, { planeIndex: 0, format });
+						findPeak(values);
+					} finally {
+						audioData.close();
+					}
+				},
+				error: (error) => {
+					codecError ??= error;
+				},
+			});
+			try {
+				decoder.configure(primingDecoderConfig);
+				for (const chunk of chunks) {
+					decoder.decode(chunk);
+				}
+				await decoder.flush();
+				if (codecError) throw codecError;
+				assert(peakIndex !== null);
+			} finally {
+				if (decoder.state !== 'closed') {
+					decoder.close();
+				}
+			}
+		};
+
+		try {
+			await decodeWithWebCodecs();
+		} catch (error) {
+			const decoderError = codecError ?? error;
+			if (codecString !== 'mp4a.40.2' || typeof OfflineAudioContext === 'undefined') {
+				throw decoderError;
+			}
+
+			try {
+				const adts = wrapAacPrimingProbeInAdts(chunks, primingDecoderConfig);
+				const context = new OfflineAudioContext(numberOfChannels, 1, sampleRate);
+				const buffer = await context.decodeAudioData(adts);
+				peakIndex = null;
+				peakValue = -Infinity;
+				decodedFrames = 0;
+				findPeak(buffer.getChannelData(0));
+				assert(peakIndex !== null);
+			} catch {
+				throw decoderError;
 			}
 		}
 
@@ -2905,6 +2945,24 @@ const detectAudioEncoderPrimingShift = (codec: AudioCodec, codecString: string) 
 	promise.catch(() => audioEncoderPrimingShiftPromises.delete(codecString));
 
 	return promise;
+};
+
+const wrapAacPrimingProbeInAdts = (chunks: EncodedAudioChunk[], config: AudioDecoderConfig) => {
+	assert(config.description);
+	const aacConfig = parseAacAudioSpecificConfig(toUint8Array(config.description));
+	assert(aacConfig.coreObjectType === 2 && aacConfig.frequencyIndex < 13 && aacConfig.channelConfiguration === 1);
+	const { header, bitstream } = buildAdtsHeaderTemplate(aacConfig);
+	const bytes = new Uint8Array(chunks.reduce((size, chunk) => size + header.byteLength + chunk.byteLength, 0));
+	let offset = 0;
+	for (const chunk of chunks) {
+		const frameLength = header.byteLength + chunk.byteLength;
+		assert(frameLength <= 0x1fff);
+		writeAdtsFrameLength(bitstream, frameLength);
+		bytes.set(header, offset);
+		chunk.copyTo(bytes.subarray(offset + header.byteLength, offset + frameLength));
+		offset += frameLength;
+	}
+	return bytes.buffer;
 };
 
 /** Works around https://bugs.webkit.org/show_bug.cgi?id=328491 */
