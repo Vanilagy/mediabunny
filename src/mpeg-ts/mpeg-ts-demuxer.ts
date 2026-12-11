@@ -89,6 +89,9 @@ import { FileSlice, readBytes, Reader, readU16Be, readU32Be, readU8 } from '../r
 import {
 	buildMpegTsMimeType,
 	createTimestampWrapInfo,
+	detectTsPacketLayout,
+	MAX_TS_PACKET_LAYOUT_DETECTION_LENGTH,
+	MIN_TS_PACKET_LAYOUT_DETECTION_LENGTH,
 	MpegTsStreamType,
 	normalizeWrappedTimestamp,
 	MPEG_TS_TIMESCALE,
@@ -203,28 +206,19 @@ export class MpegTsDemuxer extends Demuxer {
 
 	async readMetadata() {
 		return this.metadataPromise ??= (async () => {
-			const lengthToCheck = TS_PACKET_SIZE + 16 + 1;
-			let startingSlice = this.reader.requestSlice(0, lengthToCheck);
+			let startingSlice = this.reader.requestSliceRange(
+				0,
+				MIN_TS_PACKET_LAYOUT_DETECTION_LENGTH,
+				MAX_TS_PACKET_LAYOUT_DETECTION_LENGTH,
+			);
 			if (isThenable(startingSlice)) startingSlice = await startingSlice;
 			assert(startingSlice);
 
-			const startingBytes = readBytes(startingSlice, lengthToCheck);
+			const layout = detectTsPacketLayout(readBytes(startingSlice, startingSlice.length));
+			assert(layout);
 
-			if (startingBytes[0] === 0x47 && startingBytes[TS_PACKET_SIZE] === 0x47) {
-				// Regular MPEG-TS
-				this.packetOffset = 0;
-				this.packetStride = TS_PACKET_SIZE;
-			} else if (startingBytes[0] === 0x47 && startingBytes[TS_PACKET_SIZE + 16] === 0x47) {
-				// MPEG-TS with Forward Error Correction
-				this.packetOffset = 0;
-				this.packetStride = TS_PACKET_SIZE + 16;
-			} else if (startingBytes[4] === 0x47 && startingBytes[4 + TS_PACKET_SIZE + 4] === 0x47) {
-				// MPEG-2-TS (DVHS)
-				this.packetOffset = 4;
-				this.packetStride = TS_PACKET_SIZE + 4;
-			} else {
-				throw new Error('Unreachable.');
-			}
+			this.packetOffset = layout.packetOffset;
+			this.packetStride = layout.packetStride;
 
 			const MIN_REFERENCE_POINT_PACKET_DISTANCE = 256;
 			this.minReferencePointByteDistance = MIN_REFERENCE_POINT_PACKET_DISTANCE * this.packetStride;

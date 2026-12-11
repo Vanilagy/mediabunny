@@ -12,6 +12,59 @@ export const MPEG_TS_TIMESCALE = 90_000; // MPEG-TS timestamps run on a 90 kHz c
 export const TIMESTAMP_MODULUS = 2 ** 33;
 export const TS_PACKET_SIZE = 188;
 
+const TS_PACKET_LAYOUTS = [
+	// Regular MPEG-TS
+	{
+		stride: TS_PACKET_SIZE,
+		prefixSize: 0,
+	},
+	// MPEG-TS with Forward Error Correction
+	{
+		stride: TS_PACKET_SIZE + 16,
+		prefixSize: 0,
+	},
+	// MPEG-2-TS (DVHS)
+	{
+		stride: TS_PACKET_SIZE + 4,
+		prefixSize: 4,
+	},
+];
+const MAX_TS_PACKET_STRIDE = Math.max(...TS_PACKET_LAYOUTS.map(x => x.stride));
+export const MIN_TS_PACKET_LAYOUT_DETECTION_LENGTH = MAX_TS_PACKET_STRIDE + 1;
+export const MAX_TS_PACKET_LAYOUT_DETECTION_LENGTH = 3 * MAX_TS_PACKET_STRIDE;
+
+export const detectTsPacketLayout = (bytes: Uint8Array) => {
+	for (const { stride, prefixSize } of TS_PACKET_LAYOUTS) {
+		if (bytes[prefixSize] === 0x47 && bytes[prefixSize + stride] === 0x47) {
+			return {
+				packetOffset: prefixSize,
+				packetStride: stride,
+				dataStartPos: 0,
+			};
+		}
+	}
+
+	// The data may begin in the middle of a cut-off packet, so check for that
+	for (let packetOffset = 1; packetOffset < MAX_TS_PACKET_STRIDE; packetOffset++) {
+		for (const { stride, prefixSize } of TS_PACKET_LAYOUTS) {
+			// Require three consecutive packets for confidence
+			if (
+				bytes[packetOffset] === 0x47
+				&& bytes[packetOffset + stride] === 0x47
+				&& bytes[packetOffset + 2 * stride] === 0x47
+			) {
+				return {
+					packetOffset,
+					packetStride: stride,
+					dataStartPos: Math.max(packetOffset - prefixSize, 0),
+				};
+			}
+		}
+	}
+
+	return null;
+};
+
 export type TimestampWrapInfo = {
 	reference: number;
 };
