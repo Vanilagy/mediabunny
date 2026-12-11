@@ -1677,3 +1677,66 @@ test('Duration of the last video packet with B-frames', async () => {
 	expect(seekedPacket!.sequenceNumber).toBe(lastPacket!.sequenceNumber);
 	expect(seekedPacket!.duration).toBe(lastPacket!.duration);
 });
+
+test('Resyncing on stray bytes mid-file', async () => {
+	const original = fs.readFileSync(path.join(__dirname, '../public/193039199_mp4_h264_aac_fhd_7.ts'));
+	const mid = Math.floor(original.byteLength / 2);
+	const stray = new Uint8Array(61);
+	const trailingJunk = new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05]);
+
+	const corrupted = new Uint8Array(original.byteLength + stray.byteLength + trailingJunk.byteLength);
+	corrupted.set(original.subarray(0, mid), 0);
+	corrupted.set(stray, mid);
+	corrupted.set(original.subarray(mid), mid + stray.byteLength);
+	corrupted.set(trailingJunk, original.byteLength + stray.byteLength);
+
+	using originalInput = new Input({
+		source: new BufferSource(original),
+		formats: ALL_FORMATS,
+	});
+	const originalVideoTrack = (await originalInput.getPrimaryVideoTrack())!;
+	let originalVideoCount = 0;
+	for await (const packet of new EncodedPacketSink(originalVideoTrack).packets(
+		undefined,
+		undefined,
+		{ metadataOnly: true },
+	)) {
+		void packet;
+		originalVideoCount++;
+	}
+
+	using input = new Input({
+		source: new BufferSource(corrupted),
+		formats: ALL_FORMATS,
+	});
+
+	const videoTrack = await input.getPrimaryVideoTrack();
+	const audioTrack = await input.getPrimaryAudioTrack();
+	assert(videoTrack);
+	assert(audioTrack);
+
+	const videoSink = new EncodedPacketSink(videoTrack);
+	const videoPackets: EncodedPacket[] = [];
+	for await (const packet of videoSink.packets(undefined, undefined, { metadataOnly: true })) {
+		videoPackets.push(packet);
+	}
+	expect(videoPackets.length).toBeGreaterThan(originalVideoCount * 0.8);
+
+	const audioSink = new EncodedPacketSink(audioTrack);
+	let audioPacketCount = 0;
+	for await (const packet of audioSink.packets(undefined, undefined, { metadataOnly: true })) {
+		void packet;
+		audioPacketCount++;
+	}
+	expect(audioPacketCount).toBeGreaterThan(0);
+
+	// Seeking past the stray bytes (and rewinding across them) should also work
+	const lastPacket = videoPackets[videoPackets.length - 1]!;
+	const seekedPacket = await videoSink.getPacket(lastPacket.timestamp, { metadataOnly: true });
+	expect(seekedPacket).not.toBeNull();
+	expect(seekedPacket!.timestamp).toBeCloseTo(lastPacket.timestamp, 3);
+
+	const seekedKeyPacket = await videoSink.getKeyPacket(lastPacket.timestamp, { metadataOnly: true });
+	expect(seekedKeyPacket).not.toBeNull();
+	expect(seekedKeyPacket!.type).toBe('key');
+});

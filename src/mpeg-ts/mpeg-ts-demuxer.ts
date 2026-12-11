@@ -162,7 +162,10 @@ type ElementaryStream = {
 type ElementaryVideoStream = ElementaryStream & { info: { type: 'video' } };
 type ElementaryAudioStream = ElementaryStream & { info: { type: 'audio' } };
 
+const MAX_RESYNC_SIZE = 65536;
+
 type TsPacketHeader = {
+	pos: number;
 	payloadUnitStartIndicator: number;
 	pid: number;
 	adaptationFieldControl: number;
@@ -194,6 +197,7 @@ export class MpegTsDemuxer extends Demuxer {
 	seekChunkSize = 5 * 1024 * 1024; // 5 MiB, picked because most HLS segments are below this size
 	minReferencePointByteDistance = -1;
 	timestampWrapInfo: TimestampWrapInfo | null = null;
+	hasWarnedAboutSyncLoss = false;
 
 	constructor(input: Input) {
 		super(input);
@@ -241,6 +245,8 @@ export class MpegTsDemuxer extends Demuxer {
 				if (!packetHeader) {
 					break;
 				}
+
+				currentPos = packetHeader.pos;
 
 				if (packetHeader.payloadUnitStartIndicator === 0) {
 					// Not the start of a section
@@ -932,11 +938,11 @@ export class MpegTsDemuxer extends Demuxer {
 
 		while (true) {
 			const packet = await this.readPacket(currentPos);
-			currentPos += this.packetStride;
-
 			if (!packet) {
 				break;
 			}
+
+			currentPos = packet.pos + this.packetStride;
 
 			if (!firstPacket) {
 				assert(packet.payloadUnitStartIndicator === 1); // Callers only start sections at such packets
@@ -1026,17 +1032,104 @@ export class MpegTsDemuxer extends Demuxer {
 		};
 	}
 
-	async readPacketHeader(pos: number): Promise<TsPacketHeader | null> {
-		let slice = this.reader.requestSlice(pos, 4);
-		if (isThenable(slice)) slice = await slice;
+	private warnSyncLoss() {
+		if (!this.hasWarnedAboutSyncLoss) {
+			this.hasWarnedAboutSyncLoss = true;
+			Logging._warn('MPEG-TS packet sync byte not found at expected position; resyncing.');
+		}
+	}
+
+	async findNextSyncPos(startPos: number): Promise<number | null> {
+		const minLength = this.packetStride + 1;
+		const maxLength = MAX_RESYNC_SIZE + this.packetStride;
+		let slice = this.reader.requestSliceRange(startPos, minLength, maxLength);
+		if (isThenable(slice)) {
+			slice = await slice;
+		}
 
 		if (!slice) {
 			return null;
 		}
 
-		const syncByte = readU8(slice);
+		const bytes = readBytes(slice, slice.length);
+		const limit = bytes.byteLength - this.packetStride;
+		for (let i = 0; i < limit; i++) {
+			if (bytes[i] === 0x47 && bytes[i + this.packetStride] === 0x47) {
+				this.warnSyncLoss();
+				return startPos + i;
+			}
+		}
+
+		return null;
+	}
+
+	async findPrevSyncPos(pos: number, minPos: number): Promise<number | null> {
+		const searchStart = Math.max(minPos, pos - MAX_RESYNC_SIZE);
+		const sliceStart = Math.max(minPos, searchStart - this.packetStride);
+		const sliceLength = pos - sliceStart;
+		if (sliceLength <= 0) {
+			return null;
+		}
+
+		let slice = this.reader.requestSlice(sliceStart, sliceLength);
+		if (isThenable(slice)) {
+			slice = await slice;
+		}
+
+		if (!slice) {
+			return null;
+		}
+
+		const bytes = readBytes(slice, sliceLength);
+		for (let candidatePos = pos - 1; candidatePos >= searchStart; candidatePos--) {
+			const i = candidatePos - sliceStart;
+			if (bytes[i] !== 0x47) {
+				continue;
+			}
+
+			if (candidatePos - this.packetStride >= sliceStart) {
+				if (bytes[i - this.packetStride] === 0x47) {
+					this.warnSyncLoss();
+					return candidatePos;
+				}
+			} else if (candidatePos === minPos) {
+				this.warnSyncLoss();
+				return candidatePos;
+			}
+		}
+
+		return null;
+	}
+
+	async readPacketHeader(pos: number): Promise<TsPacketHeader | null> {
+		let slice = this.reader.requestSlice(pos, 4);
+		if (isThenable(slice)) {
+			slice = await slice;
+		}
+
+		if (!slice) {
+			return null;
+		}
+
+		let syncByte = readU8(slice);
 		if (syncByte !== 0x47) {
-			throw new Error('Invalid TS packet sync byte; the file is likely corrupted.');
+			const resyncedPos = await this.findNextSyncPos(pos + 1);
+			if (resyncedPos === null) {
+				return null;
+			}
+
+			pos = resyncedPos;
+			slice = this.reader.requestSlice(pos, 4);
+			if (isThenable(slice)) {
+				slice = await slice;
+			}
+
+			if (!slice) {
+				return null;
+			}
+
+			syncByte = readU8(slice);
+			assert(syncByte === 0x47);
 		}
 
 		const nextTwoBytes = readU16Be(slice);
@@ -1055,6 +1148,61 @@ export class MpegTsDemuxer extends Demuxer {
 		const continuityCounter = nextByte & 0xF;
 
 		return {
+			pos,
+			payloadUnitStartIndicator,
+			pid,
+			adaptationFieldControl,
+		};
+	}
+
+	async readPacketHeaderBackward(pos: number, minPos: number): Promise<TsPacketHeader | null> {
+		let slice = this.reader.requestSlice(pos, 4);
+		if (isThenable(slice)) {
+			slice = await slice;
+		}
+
+		if (!slice) {
+			return null;
+		}
+
+		let syncByte = readU8(slice);
+		if (syncByte !== 0x47) {
+			const resyncedPos = await this.findPrevSyncPos(pos, minPos);
+			if (resyncedPos === null) {
+				return null;
+			}
+
+			pos = resyncedPos;
+			slice = this.reader.requestSlice(pos, 4);
+			if (isThenable(slice)) {
+				slice = await slice;
+			}
+
+			if (!slice) {
+				return null;
+			}
+
+			syncByte = readU8(slice);
+			assert(syncByte === 0x47);
+		}
+
+		const nextTwoBytes = readU16Be(slice);
+		// eslint-disable-next-line @typescript-eslint/no-unused-vars
+		const transportErrorIndicator = nextTwoBytes >> 15;
+		const payloadUnitStartIndicator = (nextTwoBytes >> 14) & 0x1;
+		// eslint-disable-next-line @typescript-eslint/no-unused-vars
+		const transportPriority = (nextTwoBytes >> 13) & 0x1;
+		const pid = nextTwoBytes & 0x1FFF;
+
+		const nextByte = readU8(slice);
+		// eslint-disable-next-line @typescript-eslint/no-unused-vars
+		const transportScramblingControl = nextByte >> 6;
+		const adaptationFieldControl = (nextByte >> 4) & 0x3;
+		// eslint-disable-next-line @typescript-eslint/no-unused-vars
+		const continuityCounter = nextByte & 0xF;
+
+		return {
+			pos,
 			payloadUnitStartIndicator,
 			pid,
 			adaptationFieldControl,
@@ -1064,17 +1212,34 @@ export class MpegTsDemuxer extends Demuxer {
 	async readPacket(pos: number): Promise<TsPacket | null> {
 		// Code in here is duplicated from readPacketHeader for performance reasons
 		let slice = this.reader.requestSlice(pos, TS_PACKET_SIZE);
-		if (isThenable(slice)) slice = await slice;
+		if (isThenable(slice)) {
+			slice = await slice;
+		}
 
 		if (!slice) {
 			return null;
 		}
 
-		const bytes = readBytes(slice, TS_PACKET_SIZE);
+		let bytes = readBytes(slice, TS_PACKET_SIZE);
 
-		const syncByte = bytes[0]!;
-		if (syncByte !== 0x47) {
-			throw new Error('Invalid TS packet sync byte; the file is likely corrupted.');
+		if (bytes[0] !== 0x47) {
+			const resyncedPos = await this.findNextSyncPos(pos + 1);
+			if (resyncedPos === null) {
+				return null;
+			}
+
+			pos = resyncedPos;
+			slice = this.reader.requestSlice(pos, TS_PACKET_SIZE);
+			if (isThenable(slice)) {
+				slice = await slice;
+			}
+
+			if (!slice) {
+				return null;
+			}
+
+			bytes = readBytes(slice, TS_PACKET_SIZE);
+			assert(bytes[0] === 0x47);
 		}
 
 		const nextTwoBytes = (bytes[1]! << 8) + bytes[2]!;
@@ -1093,6 +1258,7 @@ export class MpegTsDemuxer extends Demuxer {
 		const continuityCounter = nextByte & 0xF;
 
 		return {
+			pos,
 			payloadUnitStartIndicator,
 			pid,
 			adaptationFieldControl,
@@ -1347,17 +1513,21 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 		let pos = sectionStartPos - demuxer.packetStride;
 
 		while (pesPacketsToRewind > 0 && pos >= demuxer.packetOffset) {
-			const packetHeader = await demuxer.readPacketHeader(pos);
-			assert(packetHeader);
+			const packetHeader = await demuxer.readPacketHeaderBackward(pos, demuxer.packetOffset);
+			if (!packetHeader) {
+				break;
+			}
+
+			pos = packetHeader.pos;
 
 			if (packetHeader.pid === this.elementaryStream.pid && packetHeader.payloadUnitStartIndicator === 1) {
 				const pesSection = await demuxer.readSection(pos, false);
-				assert(pesSection);
-
-				const pesHeader = readPesPacketHeader(demuxer, pesSection, false);
-				if (pesHeader && pesHeader.pts !== null) {
-					startPos = pos;
-					pesPacketsToRewind--;
+				if (pesSection) {
+					const pesHeader = readPesPacketHeader(demuxer, pesSection, false);
+					if (pesHeader && pesHeader.pts !== null) {
+						startPos = pos;
+						pesPacketsToRewind--;
+					}
 				}
 			}
 
@@ -1431,9 +1601,11 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 
 			while (currentPos < endPos) {
 				const packetHeader = await demuxer.readPacketHeader(currentPos);
-				if (!packetHeader) {
+				if (!packetHeader || packetHeader.pos >= endPos) {
 					return null;
 				}
+
+				currentPos = packetHeader.pos;
 
 				if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
 					const section = await demuxer.readSection(currentPos, false);
@@ -1581,6 +1753,8 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 						break outer; // End of file
 					}
 
+					currentPos = packetHeader.pos;
+
 					if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
 						const section = await demuxer.readSection(currentPos, false);
 						if (section) {
@@ -1609,10 +1783,15 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 				let pos = currentPesHeader.sectionStartPos - demuxer.packetStride;
 
 				while (pos >= firstPesPacketHeader.sectionStartPos) {
-					const packetHeader = await demuxer.readPacketHeader(pos);
+					const packetHeader = await demuxer.readPacketHeaderBackward(
+						pos,
+						firstPesPacketHeader.sectionStartPos,
+					);
 					if (!packetHeader) {
 						break outer;
 					}
+
+					pos = packetHeader.pos;
 
 					if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
 						const section = await demuxer.readSection(pos, false);
@@ -1718,6 +1897,8 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 							break outer; // End of file
 						}
 
+						currentPos = packetHeader.pos;
+
 						if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
 							const section = await demuxer.readSection(currentPos, false);
 							if (section) {
@@ -1746,10 +1927,15 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 							let pos = startPesHeader.sectionStartPos - demuxer.packetStride;
 
 							while (pos >= firstPesPacketHeader.sectionStartPos) {
-								const packetHeader = await demuxer.readPacketHeader(pos);
+								const packetHeader = await demuxer.readPacketHeaderBackward(
+									pos,
+									firstPesPacketHeader.sectionStartPos,
+								);
 								if (!packetHeader) {
 									break outer;
 								}
+
+								pos = packetHeader.pos;
 
 								if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
 									const section = await demuxer.readSection(pos, false);
@@ -1990,14 +2176,19 @@ class PacketReadingContext {
 
 		// Data is taken in one TS packet at a time
 		while (this.endPos < targetEndPos && !this.reachedEnd) {
-			const pos = this.nextTsPacketPos;
-			const packet = await this.demuxer.readPacket(pos);
+			const expectedPos = this.nextTsPacketPos;
+			const packet = await this.demuxer.readPacket(expectedPos);
 			if (!packet) {
 				this.reachedEnd = true;
 				break;
 			}
 
-			this.nextTsPacketPos += this.demuxer.packetStride;
+			const pos = packet.pos;
+			this.nextTsPacketPos = pos + this.demuxer.packetStride;
+
+			if (pos !== expectedPos) {
+				this.isInPesPacket = false;
+			}
 
 			if (packet.pid !== this.pid) {
 				continue;
