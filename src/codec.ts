@@ -163,27 +163,48 @@ export const AVC_LEVEL_TABLE = [
 
 // https://en.wikipedia.org/wiki/High_Efficiency_Video_Coding
 const HEVC_LEVEL_TABLE = [
-	{ maxPictureSize: 36864, maxBitrate: 128000, tier: 'L', level: 30 }, // Level 1 (Low Tier)
-	{ maxPictureSize: 122880, maxBitrate: 1500000, tier: 'L', level: 60 }, // Level 2 (Low Tier)
-	{ maxPictureSize: 245760, maxBitrate: 3000000, tier: 'L', level: 63 }, // Level 2.1 (Low Tier)
-	{ maxPictureSize: 552960, maxBitrate: 6000000, tier: 'L', level: 90 }, // Level 3 (Low Tier)
-	{ maxPictureSize: 983040, maxBitrate: 10000000, tier: 'L', level: 93 }, // Level 3.1 (Low Tier)
-	{ maxPictureSize: 2228224, maxBitrate: 12000000, tier: 'L', level: 120 }, // Level 4 (Low Tier)
-	{ maxPictureSize: 2228224, maxBitrate: 30000000, tier: 'H', level: 120 }, // Level 4 (High Tier)
-	{ maxPictureSize: 2228224, maxBitrate: 20000000, tier: 'L', level: 123 }, // Level 4.1 (Low Tier)
-	{ maxPictureSize: 2228224, maxBitrate: 50000000, tier: 'H', level: 123 }, // Level 4.1 (High Tier)
-	{ maxPictureSize: 8912896, maxBitrate: 25000000, tier: 'L', level: 150 }, // Level 5 (Low Tier)
-	{ maxPictureSize: 8912896, maxBitrate: 100000000, tier: 'H', level: 150 }, // Level 5 (High Tier)
-	{ maxPictureSize: 8912896, maxBitrate: 40000000, tier: 'L', level: 153 }, // Level 5.1 (Low Tier)
-	{ maxPictureSize: 8912896, maxBitrate: 160000000, tier: 'H', level: 153 }, // Level 5.1 (High Tier)
-	{ maxPictureSize: 8912896, maxBitrate: 60000000, tier: 'L', level: 156 }, // Level 5.2 (Low Tier)
-	{ maxPictureSize: 8912896, maxBitrate: 240000000, tier: 'H', level: 156 }, // Level 5.2 (High Tier)
-	{ maxPictureSize: 35651584, maxBitrate: 60000000, tier: 'L', level: 180 }, // Level 6 (Low Tier)
-	{ maxPictureSize: 35651584, maxBitrate: 240000000, tier: 'H', level: 180 }, // Level 6 (High Tier)
-	{ maxPictureSize: 35651584, maxBitrate: 120000000, tier: 'L', level: 183 }, // Level 6.1 (Low Tier)
-	{ maxPictureSize: 35651584, maxBitrate: 480000000, tier: 'H', level: 183 }, // Level 6.1 (High Tier)
-	{ maxPictureSize: 35651584, maxBitrate: 240000000, tier: 'L', level: 186 }, // Level 6.2 (Low Tier)
-	{ maxPictureSize: 35651584, maxBitrate: 800000000, tier: 'H', level: 186 }, // Level 6.2 (High Tier)
+	// Level 1 (Main Tier)
+	{ maxPictureSize: 36864, maxSampleRate: 552960, maxBitrate: 128000, tier: 'L', level: 30 },
+	// Level 2 (Main Tier)
+	{ maxPictureSize: 122880, maxSampleRate: 3686400, maxBitrate: 1500000, tier: 'L', level: 60 },
+	// Level 2.1 (Main Tier)
+	{ maxPictureSize: 245760, maxSampleRate: 7372800, maxBitrate: 3000000, tier: 'L', level: 63 },
+	// Level 3 (Main Tier)
+	{ maxPictureSize: 552960, maxSampleRate: 16588800, maxBitrate: 6000000, tier: 'L', level: 90 },
+	// Level 3.1 (Main Tier)
+	{ maxPictureSize: 983040, maxSampleRate: 33177600, maxBitrate: 10000000, tier: 'L', level: 93 },
+	// Level 4 (Main Tier)
+	{ maxPictureSize: 2228224, maxSampleRate: 66846720, maxBitrate: 12000000, tier: 'L', level: 120 },
+	// Level 4 (High Tier)
+	{ maxPictureSize: 2228224, maxSampleRate: 66846720, maxBitrate: 30000000, tier: 'H', level: 120 },
+	// Level 4.1 (Main Tier)
+	{ maxPictureSize: 2228224, maxSampleRate: 133693440, maxBitrate: 20000000, tier: 'L', level: 123 },
+	// Level 4.1 (High Tier)
+	{ maxPictureSize: 2228224, maxSampleRate: 133693440, maxBitrate: 50000000, tier: 'H', level: 123 },
+	// Level 5 (Main Tier)
+	{ maxPictureSize: 8912896, maxSampleRate: 267386880, maxBitrate: 25000000, tier: 'L', level: 150 },
+	// Level 5 (High Tier)
+	{ maxPictureSize: 8912896, maxSampleRate: 267386880, maxBitrate: 100000000, tier: 'H', level: 150 },
+	// Level 5.1 (Main Tier)
+	{ maxPictureSize: 8912896, maxSampleRate: 534773760, maxBitrate: 40000000, tier: 'L', level: 153 },
+	// Level 5.1 (High Tier)
+	{ maxPictureSize: 8912896, maxSampleRate: 534773760, maxBitrate: 160000000, tier: 'H', level: 153 },
+	// Level 5.2 (Main Tier)
+	{ maxPictureSize: 8912896, maxSampleRate: 1069547520, maxBitrate: 60000000, tier: 'L', level: 156 },
+	// Level 5.2 (High Tier)
+	{ maxPictureSize: 8912896, maxSampleRate: 1069547520, maxBitrate: 240000000, tier: 'H', level: 156 },
+	// Level 6 (Main Tier)
+	{ maxPictureSize: 35651584, maxSampleRate: 1069547520, maxBitrate: 60000000, tier: 'L', level: 180 },
+	// Level 6 (High Tier)
+	{ maxPictureSize: 35651584, maxSampleRate: 1069547520, maxBitrate: 240000000, tier: 'H', level: 180 },
+	// Level 6.1 (Main Tier)
+	{ maxPictureSize: 35651584, maxSampleRate: 2139095040, maxBitrate: 120000000, tier: 'L', level: 183 },
+	// Level 6.1 (High Tier)
+	{ maxPictureSize: 35651584, maxSampleRate: 2139095040, maxBitrate: 480000000, tier: 'H', level: 183 },
+	// Level 6.2 (Main Tier)
+	{ maxPictureSize: 35651584, maxSampleRate: 4278190080, maxBitrate: 240000000, tier: 'L', level: 186 },
+	// Level 6.2 (High Tier)
+	{ maxPictureSize: 35651584, maxSampleRate: 4278190080, maxBitrate: 800000000, tier: 'H', level: 186 },
 ];
 
 // https://en.wikipedia.org/wiki/VP9
@@ -293,6 +314,7 @@ export const buildVideoCodecString = (
 	height: number,
 	bitrate: number,
 	alpha: boolean,
+	framerate?: number,
 ) => {
 	if (codec === 'avc') {
 		// Needed as a workaround for https://github.com/WebKit/WebKit/pull/74602, otherwise the encoder stalls.
@@ -323,9 +345,18 @@ export const buildVideoCodecString = (
 		const compatibilityFlags = '6'; // Taken from the example in ISO 14496-15
 
 		const pictureSize = width * height;
-		const levelInfo = HEVC_LEVEL_TABLE.find(
-			level => pictureSize <= level.maxPictureSize && bitrate <= level.maxBitrate,
-		) ?? last(HEVC_LEVEL_TABLE)!;
+		const sampleRate = framerate !== undefined && Number.isFinite(framerate) && framerate > 0
+			? pictureSize * framerate
+			: 0;
+		const fitsLevel = (level: typeof HEVC_LEVEL_TABLE[number]) =>
+			pictureSize <= level.maxPictureSize
+			&& sampleRate <= level.maxSampleRate
+			&& bitrate <= level.maxBitrate;
+		// Prefer Main Tier ('L') over High Tier ('H') when a higher Main Tier level fits; many hardware encoders
+		// (notably Windows MediaFoundation) only support Main Tier.
+		const levelInfo = HEVC_LEVEL_TABLE.find(level => level.tier === 'L' && fitsLevel(level))
+			?? HEVC_LEVEL_TABLE.find(fitsLevel)
+			?? last(HEVC_LEVEL_TABLE)!;
 
 		const constraintFlags = 'B0'; // Progressive source flag
 
