@@ -345,8 +345,7 @@ test('Custom encoder init pending during cancel', async () => {
 	await output.cancel();
 	await addPromise;
 
-	expect(events[0]).toBe('init');
-	expect(events.at(-1)).toBe('close');
+	expect(events).toEqual(['init', 'close']);
 });
 
 test('Custom encoder init pending during finalize', async () => {

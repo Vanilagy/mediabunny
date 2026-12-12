@@ -2733,6 +2733,12 @@ class AudioEncoderWrapper {
 	}
 
 	async flushAndClose(forceClose: boolean) {
+		if (forceClose) {
+			// Mark as closed before waiting for a still-initializing encoder, so that a pending `add()` resuming
+			// from that wait won't encode its sample anymore. There's nothing to flush on a forced close anyway.
+			this.closed = true;
+		}
+
 		// An encoder that's still initializing can't be flushed or closed yet, so let it finish first
 		await this.ensureEncoderPromise?.catch(() => {});
 
