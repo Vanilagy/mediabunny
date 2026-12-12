@@ -790,6 +790,8 @@ export class UrlSource extends PathedSource {
 	/** @internal */
 	_abortControllers = new Map<ReadWorker, AbortController>();
 	/** @internal */
+	_readers = new Set<ReadableStreamDefaultReader<Uint8Array>>();
+	/** @internal */
 	_sequentialAbortController: AbortController | null = null;
 
 	/**
@@ -1125,85 +1127,97 @@ export class UrlSource extends PathedSource {
 			}
 
 			const reader = response.body.getReader();
+			this._readers.add(reader);
 			const responseStartPos = worker.currentPos;
 
-			while (true) {
-				if (worker.currentPos >= worker.targetPos || worker.aborted) {
-					abortController.abort();
-					this._orchestrator.signalWorkerStoppedRunning(worker);
+			try {
+				while (true) {
+					if (worker.currentPos >= worker.targetPos || worker.aborted) {
+						abortController.abort();
+						this._orchestrator.signalWorkerStoppedRunning(worker);
 
-					return;
-				}
-
-				let readResult: ReadableStreamReadResult<Uint8Array>;
-
-				try {
-					readResult = await reader.read();
-				} catch (error) {
-					if (abortController.signal.aborted) {
-						// No need to try to retry
-						throw error;
+						return;
 					}
 
-					const retryDelayInSeconds = this._getRetryDelay(++consecutiveReadFailures, error, this._url);
-					if (retryDelayInSeconds !== null) {
-						Logging._error('Error while reading response stream. Attempting to resume.', error);
+					let readResult: ReadableStreamReadResult<Uint8Array>;
+
+					try {
+						readResult = await reader.read();
+					} catch (error) {
+						if (this._disposed || worker.aborted) {
+							this._orchestrator.signalWorkerStoppedRunning(worker);
+							return;
+						}
+						if (abortController.signal.aborted) {
+							// No need to try to retry
+							throw error;
+						}
+
+						const retryDelayInSeconds = this._getRetryDelay(++consecutiveReadFailures, error, this._url);
+						if (retryDelayInSeconds !== null) {
+							Logging._error('Error while reading response stream. Attempting to resume.', error);
+							await wait(1000 * retryDelayInSeconds);
+
+							break;
+						} else {
+							throw error;
+						}
+					}
+
+					if (worker.aborted) {
+						continue; // Cleanup happens in next iteration
+					}
+
+					const { done, value } = readResult;
+
+					if (done) {
+						if (worker.currentPos >= worker.targetPos) {
+							// All data was delivered, we're good
+							this._orchestrator.onWorkerFinished(worker);
+							return;
+						}
+
+						if (
+							!worker.strictTarget
+							&& (worker.currentPos === responseStartPos || response.headers.has('Content-Encoding'))
+						) {
+							// The target was only speculative, and either nothing was left at all, or the response was
+							// encoded, meaning its byte positions don't line up with ours and it can't be continued
+							// anyway
+							this._orchestrator.onWorkerFinished(worker);
+							return;
+						}
+
+						// The response stopped early, before the target. This can happen if server decides to cap range
+						// requests arbitrarily, even if the request had an uncapped end, so it says nothing about where
+						// the resource ends. Let's fetch the rest of the data using a new request.
+						if (worker.currentPos > responseStartPos) {
+							// Response still moved us forward; keep going immediately
+							break;
+						}
+
+						// The response didn't get us any further, so back off instead of hammering the server
+						consecutiveReadFailures++;
+						const error = new Error('Range response ended without delivering any data.');
+						const retryDelayInSeconds = this._getRetryDelay(consecutiveReadFailures, error, this._url);
+						if (retryDelayInSeconds === null) {
+							throw error;
+						}
+
+						Logging._error('Retrying range request that ended without delivering any data.');
 						await wait(1000 * retryDelayInSeconds);
 
 						break;
-					} else {
-						throw error;
 					}
+
+					consecutiveReadFailures = 0;
+					this._dispatchResourceRead(worker.currentPos, worker.currentPos + value.length);
+					this._orchestrator.supplyWorkerData(worker, value);
 				}
-
-				if (worker.aborted) {
-					continue; // Cleanup happens in next iteration
-				}
-
-				const { done, value } = readResult;
-
-				if (done) {
-					if (worker.currentPos >= worker.targetPos) {
-						// All data was delivered, we're good
-						this._orchestrator.onWorkerFinished(worker);
-						return;
-					}
-
-					if (
-						!worker.strictTarget
-						&& (worker.currentPos === responseStartPos || response.headers.has('Content-Encoding'))
-					) {
-						// The target was only speculative, and either nothing was left at all, or the response was
-						// encoded, meaning its byte positions don't line up with ours and it can't be continued anyway
-						this._orchestrator.onWorkerFinished(worker);
-						return;
-					}
-
-					// The response stopped early, before the target. This can happen if server decides to cap range
-					// requests arbitrarily, even if the request had an uncapped end, so it says nothing about where the
-					// resource ends. Let's fetch the rest of the data using a new request.
-					if (worker.currentPos > responseStartPos) {
-						// Response still moved us forward; keep going immediately
-						break;
-					}
-
-					// The response didn't get us any further, so back off instead of hammering the server
-					consecutiveReadFailures++;
-					const error = new Error('Range response ended without delivering any data.');
-					const retryDelayInSeconds = this._getRetryDelay(consecutiveReadFailures, error, this._url);
-					if (retryDelayInSeconds === null) {
-						throw error;
-					}
-
-					Logging._error('Retrying range request that ended without delivering any data.');
-					await wait(1000 * retryDelayInSeconds);
-
-					break;
-				}
-
-				consecutiveReadFailures = 0;
-				this._dispatchResourceRead(worker.currentPos, worker.currentPos + value.length);
-				this._orchestrator.supplyWorkerData(worker, value);
+			} finally {
+				this._readers.delete(reader);
+				void reader.cancel().catch(() => {});
+				reader.releaseLock();
 			}
 		}
 
@@ -1400,6 +1414,12 @@ export class UrlSource extends PathedSource {
 			abortController.abort();
 		}
 		this._abortControllers.clear();
+
+		for (const reader of this._readers) {
+			void reader.cancel().catch(() => {});
+		}
+		this._readers.clear();
+
 		this._sequentialAbortController?.abort();
 
 		if (this._sequentialBacking) {
