@@ -815,20 +815,32 @@ export abstract class BaseMediaSampleSink<
 			const decodePackets = async () => {
 				assert(lastKeyPacket);
 				assert(decoder);
+				const activeDecoder = decoder;
+
+				const waitForQueueSpace = async () => {
+					while (
+						sampleQueue.length + (heldSample ? 1 : 0) + activeDecoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE
+						&& !terminated
+					) {
+						({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
+						await queueDequeue;
+					}
+				};
 
 				// Continue where we left off, or start at the current key packet
 				let currentPacket = lastDecodedPacket;
 				if (!currentPacket) {
+					await waitForQueueSpace();
+					if (terminated) {
+						return;
+					}
+
 					currentPacket = lastKeyPacket;
 					decoder.decode(currentPacket);
 				}
 
 				while (currentPacket.sequenceNumber < maxSequenceNumber) {
-					while (sampleQueue.length + decoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE && !terminated) {
-						({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
-						await queueDequeue;
-					}
-
+					await waitForQueueSpace();
 					if (terminated) {
 						break;
 					}

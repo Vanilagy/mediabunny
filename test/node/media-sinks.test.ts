@@ -14,6 +14,7 @@ import {
 	EncodedAudioPacketSource,
 	EncodedPacket,
 	EncodedPacketSink,
+	EncodedVideoPacketSource,
 	FilePathSource,
 	Input,
 	InputAudioTrack,
@@ -392,4 +393,63 @@ test('PCM packets smaller than a frame', async () => {
 	}
 
 	expect(frameCounts).toEqual([480, 480]);
+});
+
+test('Timestamp iterator bounds decode queue for single-packet batches', async () => {
+	const output = new Output({
+		format: new MkvOutputFormat(),
+		target: new BufferTarget(),
+	});
+	const source = new EncodedVideoPacketSource('vp9');
+	output.addVideoTrack(source);
+	await output.start();
+
+	const meta = {
+		decoderConfig: {
+			codec: 'vp09.00.10.08',
+			codedWidth: 1,
+			codedHeight: 1,
+		},
+	};
+	for (let i = 0; i < 20; i++) {
+		await source.add(new EncodedPacket(new Uint8Array(1), 'key', i, 1), i === 0 ? meta : undefined);
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	// Skip every other keyframe so each timestamp starts a new 1-packet batch
+	const queryTimestamps = Array.from({ length: 10 }, (_, i) => i * 2);
+	const iterator = new VideoSampleSink(track).samplesAtTimestamps(queryTimestamps);
+
+	const first = await iterator.next();
+	assert(!first.done && first.value);
+	expect(first.value.timestamp).toBe(0);
+	first.value.close();
+
+	// Wait for the pump to settle while the consumer is idle
+	const decoder = last(decoders);
+	assert(decoder instanceof FakeVideoDecoder);
+	let decodedCount = -1;
+	while (decoder.decodedCount !== decodedCount) {
+		decodedCount = decoder.decodedCount;
+		await new Promise(resolve => setTimeout(resolve, 50));
+	}
+
+	// 1 consumed + at most MAX_QUEUE_SIZE (4) buffered
+	expect(decoder.decodedCount).toBeLessThanOrEqual(5);
+
+	const remainingTimestamps: number[] = [];
+	for await (using sample of iterator) {
+		assert(sample);
+		remainingTimestamps.push(sample.timestamp);
+	}
+
+	expect(remainingTimestamps).toEqual(queryTimestamps.slice(1));
+	await vi.waitFor(() => expect(decoder.closed).toBe(true));
 });
