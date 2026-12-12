@@ -584,6 +584,7 @@ export abstract class BaseMediaSampleSink<
 					outOfBandError = error;
 					hasOutOfBandError = true;
 					onQueueNotEmpty();
+					onQueueDequeue();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -610,7 +611,7 @@ export abstract class BaseMediaSampleSink<
 			const packets = packetSink.packets(keyPacket ?? undefined, endPacket, packetRetrievalOptions);
 			await packets.next(); // Skip the start packet as we already have it
 
-			while (currentPacket && !ended && !this._track.input._disposed) {
+			while (currentPacket && !ended && !hasOutOfBandError && !this._track.input._disposed) {
 				if (sampleQueue.length + decoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE) {
 					({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
 					await queueDequeue;
@@ -629,7 +630,7 @@ export abstract class BaseMediaSampleSink<
 
 			await packets.return();
 
-			if (!terminated && !this._track.input._disposed) {
+			if (!terminated && !hasOutOfBandError && !this._track.input._disposed) {
 				await decoder.flush();
 			}
 
@@ -649,7 +650,7 @@ export abstract class BaseMediaSampleSink<
 		}).finally(() => {
 			track.input._disposeCallbacks.delete(terminate);
 			decoder?.close();
-			if (track.input._disposed) {
+			if (track.input._disposed || hasOutOfBandError) {
 				closeSamples();
 			}
 		});
@@ -796,7 +797,9 @@ export abstract class BaseMediaSampleSink<
 				if (!hasOutOfBandError) {
 					outOfBandError = error;
 					hasOutOfBandError = true;
+					onTerminated();
 					onQueueNotEmpty();
+					onQueueDequeue();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -824,12 +827,16 @@ export abstract class BaseMediaSampleSink<
 				}
 
 				while (currentPacket.sequenceNumber < maxSequenceNumber) {
-					while (sampleQueue.length + decoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE && !terminated) {
+					while (
+						sampleQueue.length + decoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE
+						&& !terminated
+						&& !hasOutOfBandError
+					) {
 						({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
 						await queueDequeue;
 					}
 
-					if (terminated) {
+					if (terminated || hasOutOfBandError) {
 						break;
 					}
 
@@ -846,6 +853,10 @@ export abstract class BaseMediaSampleSink<
 			};
 
 			const flushDecoder = async () => {
+				if (terminated || hasOutOfBandError || this._track.input._disposed) {
+					return;
+				}
+
 				assert(decoder);
 				await decoder.flush();
 
@@ -867,7 +878,7 @@ export abstract class BaseMediaSampleSink<
 					const timestamp = result.value;
 					validateTimestamp(timestamp);
 
-					if (terminated || this._track.input._disposed) {
+					if (terminated || hasOutOfBandError || this._track.input._disposed) {
 						break;
 					}
 
@@ -925,7 +936,7 @@ export abstract class BaseMediaSampleSink<
 				timestampIterator.return().catch(() => {});
 			}
 
-			if (!terminated && !this._track.input._disposed) {
+			if (!terminated && !hasOutOfBandError && !this._track.input._disposed) {
 				await flushDecoder();
 			}
 
@@ -940,7 +951,7 @@ export abstract class BaseMediaSampleSink<
 		}).finally(() => {
 			track.input._disposeCallbacks.delete(terminate);
 			decoder?.close();
-			if (track.input._disposed) {
+			if (track.input._disposed || hasOutOfBandError) {
 				closeSamples();
 			}
 		});
