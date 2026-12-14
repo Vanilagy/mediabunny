@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync } from 'node:zlib';
-import { assert, promiseWithResolvers, rejectAfter } from '../../src/misc.js';
+import { assert, promiseWithResolvers, rejectAfter, wait } from '../../src/misc.js';
 import { FileSlice, Reader, readBytes } from '../../src/reader.js';
 import {
 	ALL_FORMATS,
@@ -688,14 +688,38 @@ test('UrlSource frees a range request only after its last reader cancels', async
 	first.abort();
 	await expect(a).rejects.toBe(first.signal.reason);
 	await expect(queued).rejects.toBe(first.signal.reason);
+	await wait(0);
 	expect(signal.aborted).toBe(false);
 
 	second.abort();
 	await expect(b).rejects.toBe(second.signal.reason);
-	expect(signal.aborted).toBe(true);
 	expectBytes(await target, data.subarray(6 * 2 ** 20, 6 * 2 ** 20 + 8));
+	expect(signal.aborted).toBe(true);
 	expect(fetchFn).toHaveBeenCalledTimes(2);
 	gate.resolve();
+});
+
+test('UrlSource lets a replacement reader reuse a range during a seek', async () => {
+	const data = createTestData(2 ** 20);
+	const gate = promiseWithResolvers();
+	const fetchFn = vi.fn(createRangeFetchFn(data, {
+		exposeSize: () => true,
+		beforeResponse: () => gate.promise,
+	}));
+	using ref = new UrlSource('https://example.com/file.bin', { fetchFn }).ref();
+	const reader = new Reader(ref.source);
+	const controller = new AbortController();
+	const first = reader.requestSlice(0, 8, controller.signal);
+
+	controller.abort();
+	await expect(first).rejects.toBe(controller.signal.reason);
+	const replacement = reader.requestSlice(4, 8);
+	await wait(0);
+	const aborted = fetchFn.mock.calls[0]![1]!.signal!.aborted;
+	gate.resolve();
+	expectBytes(await replacement, data.subarray(4, 12));
+	expect(fetchFn).toHaveBeenCalledTimes(1);
+	expect(aborted).toBe(false);
 });
 
 test('UrlSource queued read with capped responses', async () => {

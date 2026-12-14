@@ -2517,16 +2517,20 @@ class ReadOrchestrator {
 			}
 		}
 
-		for (let i = this.workers.length - 1; i >= 0; i--) {
-			const worker = this.workers[i]!;
-			if (detach(worker.pendingSlices)) {
-				worker.aborted = true;
-				this.workers.splice(i, 1);
-				this.options.onIdleWorkerRemoved?.(worker);
-				// A custom fetch function may ignore the abort, so don't wait for its promise to settle.
-				this.startNextQueuedRead();
+		// A seek can close one iterator just before its replacement asks for the same bytes.
+		// Give the new reader until the next task to join an in-flight request.
+		setTimeout(() => {
+			for (let i = this.workers.length - 1; i >= 0; i--) {
+				const worker = this.workers[i]!;
+				if (detach(worker.pendingSlices)) {
+					worker.aborted = true;
+					this.workers.splice(i, 1);
+					this.options.onIdleWorkerRemoved?.(worker);
+					// A custom fetch function may ignore the abort, so don't wait for its promise to settle.
+					this.startNextQueuedRead();
+				}
 			}
-		}
+		}, 0);
 	}
 
 	checkHoleAgainstWorker(worker: ReadWorker, hole: Hole, pendingSlices: PendingSlice[]) {
