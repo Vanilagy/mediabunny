@@ -90,6 +90,7 @@
     "@types/markdown-it-footnote": "^3.0.4",
     "@types/node": "^22.13.10",
     "@vitest/browser-webdriverio": "4.1.12",
+    "@webgpu/types": "^0.1.74",
     "esbuild": "^0.25.1",
     "esbuild-plugin-external-global": "^1.0.1",
     "eslint": "^9.22.0",
