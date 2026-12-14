@@ -668,6 +668,36 @@ test('UrlSource queued prefetch beyond the end', async () => {
 	expectBytes(await slice, data.subarray(600_000, 1_200_000));
 });
 
+test('UrlSource frees a range request only after its last reader cancels', async () => {
+	const data = createTestData(8 * 2 ** 20);
+	const gate = promiseWithResolvers();
+	const fetchFn = vi.fn(createRangeFetchFn(data, {
+		exposeSize: () => true,
+		beforeResponse: start => start === 0 ? gate.promise : null,
+	}));
+	using ref = new UrlSource('https://example.com/file.bin', { parallelism: 1, fetchFn }).ref();
+	const reader = new Reader(ref.source);
+	const first = new AbortController();
+	const second = new AbortController();
+	const a = reader.requestSlice(0, 8, first.signal);
+	const b = reader.requestSlice(4, 8, second.signal);
+	const queued = reader.requestSlice(3 * 2 ** 20, 8, first.signal);
+	const target = reader.requestSlice(6 * 2 ** 20, 8);
+	const signal = fetchFn.mock.calls[0]![1]!.signal!;
+
+	first.abort();
+	await expect(a).rejects.toBe(first.signal.reason);
+	await expect(queued).rejects.toBe(first.signal.reason);
+	expect(signal.aborted).toBe(false);
+
+	second.abort();
+	await expect(b).rejects.toBe(second.signal.reason);
+	expect(signal.aborted).toBe(true);
+	expectBytes(await target, data.subarray(6 * 2 ** 20, 6 * 2 ** 20 + 8));
+	expect(fetchFn).toHaveBeenCalledTimes(2);
+	gate.resolve();
+});
+
 test('UrlSource queued read with capped responses', async () => {
 	const data = createTestData(4 * 2 ** 20);
 	const source = new UrlSource('https://example.com/file.bin', {

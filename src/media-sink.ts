@@ -72,6 +72,9 @@ import {
  * @public
  */
 export type PacketRetrievalOptions = {
+	/** @internal */
+	_signal?: AbortSignal;
+
 	/**
 	 * When set to `true`, only packet metadata (like timestamp) will be retrieved - the actual packet data will not
 	 * be loaded.
@@ -515,8 +518,10 @@ export abstract class BaseMediaSampleSink<
 		let outOfBandError = null as unknown;
 		let hasOutOfBandError = false;
 
+		const controller = new AbortController();
 		const packetRetrievalOptions: PacketRetrievalOptions = {
 			...options,
+			_signal: controller.signal,
 			verifyKeyPackets: true,
 			metadataOnly: false,
 		};
@@ -532,6 +537,7 @@ export abstract class BaseMediaSampleSink<
 		};
 		const terminate = () => {
 			terminated = true;
+			controller.abort();
 			ended = true;
 			onQueueDequeue();
 			onQueueNotEmpty();
@@ -743,8 +749,10 @@ export abstract class BaseMediaSampleSink<
 			heldSample = null;
 		};
 
+		const controller = new AbortController();
 		const retrievalOptions: PacketRetrievalOptions = {
 			...options,
+			_signal: controller.signal,
 			verifyKeyPackets: true,
 			metadataOnly: false,
 		};
@@ -760,6 +768,7 @@ export abstract class BaseMediaSampleSink<
 		};
 		const terminate = () => {
 			terminated = true;
+			controller.abort();
 			onTerminated();
 			onQueueDequeue();
 			onQueueNotEmpty();

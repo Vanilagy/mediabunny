@@ -76,6 +76,7 @@ export abstract class Source extends EventEmitter<SourceEvents> {
 		end: number,
 		minReadPosition: number,
 		maxReadPosition: number,
+		signal?: AbortSignal,
 	): MaybePromise<ReadResult | null>;
 	/** @internal */
 	abstract _dispose(): void;
@@ -948,6 +949,7 @@ export class UrlSource extends PathedSource {
 		end: number,
 		minReadPosition: number,
 		maxReadPosition: number,
+		signal?: AbortSignal,
 	): MaybePromise<ReadResult | null> {
 		if (this._length !== null && end > this._length) {
 			return null;
@@ -961,6 +963,7 @@ export class UrlSource extends PathedSource {
 					offset + end,
 					Math.max(offset + minReadPosition, offset),
 					offset + Math.min(maxReadPosition, this._length ?? Infinity),
+					signal,
 				);
 
 		const processResult = (result: ReadResult | null) => {
@@ -1010,6 +1013,11 @@ export class UrlSource extends PathedSource {
 				this._getRetryDelay,
 				() => abortController.signal.aborted,
 			);
+
+			if (worker.aborted) {
+				this._orchestrator.signalWorkerStoppedRunning(worker);
+				return;
+			}
 
 			// Servers clamp a range's end to the resource, so a 416 means the start lies past the end of the resource.
 			// If the response doesn't state the size, the end is right here when this worker has read its way up to it.
@@ -2259,6 +2267,7 @@ class ReadOrchestrator {
 		innerEnd: number,
 		minReadPosition: number,
 		maxReadPosition: number,
+		signal?: AbortSignal,
 	): MaybePromise<ReadResult | null> {
 		assert(!this.disposed);
 
@@ -2453,6 +2462,17 @@ class ReadOrchestrator {
 		if (!result) {
 			assert(bytes);
 
+			if (signal && pendingSlice) {
+				const onAbort = () => this.cancelSlice(pendingSlice, signal.reason);
+				if (signal.aborted) {
+					onAbort();
+				} else {
+					signal.addEventListener('abort', onAbort, { once: true });
+					const cleanup = () => signal.removeEventListener('abort', onAbort);
+					void promise.then(cleanup, cleanup);
+				}
+			}
+
 			result = promise.then(bytes => bytes && ({
 				bytes,
 				view: toDataView(bytes),
@@ -2475,6 +2495,38 @@ class ReadOrchestrator {
 		}
 
 		return result;
+	}
+
+	private cancelSlice(slice: PendingSlice, reason: unknown) {
+		slice.reject(reason);
+
+		// A slice can span multiple workers and appear more than once after queued reads merge.
+		const detach = (slices: PendingSlice[]) => {
+			const previousLength = slices.length;
+			for (let i = slices.length - 1; i >= 0; i--) {
+				if (slices[i] === slice) {
+					slices.splice(i, 1);
+				}
+			}
+			return previousLength > 0 && slices.length === 0;
+		};
+
+		for (let i = this.queuedReads.length - 1; i >= 0; i--) {
+			if (detach(this.queuedReads[i]!.pendingSlices)) {
+				this.queuedReads.splice(i, 1);
+			}
+		}
+
+		for (let i = this.workers.length - 1; i >= 0; i--) {
+			const worker = this.workers[i]!;
+			if (detach(worker.pendingSlices)) {
+				worker.aborted = true;
+				this.workers.splice(i, 1);
+				this.options.onIdleWorkerRemoved?.(worker);
+				// A custom fetch function may ignore the abort, so don't wait for its promise to settle.
+				this.startNextQueuedRead();
+			}
+		}
 	}
 
 	checkHoleAgainstWorker(worker: ReadWorker, hole: Hole, pendingSlices: PendingSlice[]) {
@@ -2601,33 +2653,37 @@ class ReadOrchestrator {
 					return;
 				}
 
-				if (this.queuedReads.length > 0) {
-					let oldestIndex = 0;
-					for (let i = 1; i < this.queuedReads.length; i++) {
-						const queuedRead = this.queuedReads[i]!;
-						if (queuedRead.age < this.queuedReads[oldestIndex]!.age) {
-							oldestIndex = i;
-						}
-					}
-
-					const queuedRead = this.queuedReads[oldestIndex]!;
-
-					const newWorker = this.createWorker(
-						queuedRead.hole.start,
-						queuedRead.hole.end,
-						queuedRead.strictTarget,
-					);
-					if (!newWorker) {
-						// In high-contention cases, it could be that we've already reached max worker count, so in this
-						// case we don't do anything.
-						return;
-					}
-
-					this.queuedReads.splice(oldestIndex, 1);
-					newWorker.pendingSlices = queuedRead.pendingSlices;
-					this.runWorker(newWorker);
-				}
+				this.startNextQueuedRead();
 			});
+	}
+
+	private startNextQueuedRead() {
+		if (this.queuedReads.length > 0) {
+			let oldestIndex = 0;
+			for (let i = 1; i < this.queuedReads.length; i++) {
+				const queuedRead = this.queuedReads[i]!;
+				if (queuedRead.age < this.queuedReads[oldestIndex]!.age) {
+					oldestIndex = i;
+				}
+			}
+
+			const queuedRead = this.queuedReads[oldestIndex]!;
+
+			const newWorker = this.createWorker(
+				queuedRead.hole.start,
+				queuedRead.hole.end,
+				queuedRead.strictTarget,
+			);
+			if (!newWorker) {
+				// In high-contention cases, it could be that we've already reached max worker count, so in this
+				// case we don't do anything.
+				return;
+			}
+
+			this.queuedReads.splice(oldestIndex, 1);
+			newWorker.pendingSlices = queuedRead.pendingSlices;
+			this.runWorker(newWorker);
+		}
 	}
 
 	/** Called by a worker when it has read some data. */

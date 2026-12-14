@@ -3602,6 +3602,7 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			let slice = this.internalTrack.demuxer.reader.requestSlice(
 				sampleInfo.sampleOffset,
 				sampleInfo.sampleSize,
+				options._signal,
 			);
 			if (isThenable(slice)) slice = await slice;
 			if (!slice) {
@@ -3679,6 +3680,7 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			let slice = this.internalTrack.demuxer.reader.requestSlice(
 				fragmentSample.byteOffset,
 				fragmentSample.byteSize,
+				options._signal,
 			);
 			if (isThenable(slice)) slice = await slice;
 			if (!slice) {

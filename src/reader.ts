@@ -26,7 +26,7 @@ export class Reader {
 		return this.source._getFileSize() ?? null;
 	}
 
-	requestSlice(start: number, length: number): MaybePromise<FileSlice | null> {
+	requestSlice(start: number, length: number, signal?: AbortSignal): MaybePromise<FileSlice | null> {
 		if (this.source._disposed) {
 			throw new InputDisposedError();
 		}
@@ -44,8 +44,12 @@ export class Reader {
 			return new FileSlice(buffer, toDataView(buffer), 0, start, start);
 		}
 
+		if (signal?.aborted) {
+			throw signal.reason;
+		}
+
 		const end = start + length;
-		const result = this.source._read(start, end, DEFAULT_MIN_READ_POSITION, DEFAULT_MAX_READ_POSITION);
+		const result = this.source._read(start, end, DEFAULT_MIN_READ_POSITION, DEFAULT_MAX_READ_POSITION, signal);
 
 		if (isThenable(result)) {
 			return result.then((x) => {
