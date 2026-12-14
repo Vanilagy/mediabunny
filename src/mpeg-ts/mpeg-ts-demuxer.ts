@@ -915,7 +915,12 @@ export class MpegTsDemuxer extends Demuxer {
 		return buildMpegTsMimeType(codecStrings);
 	}
 
-	async readSection(startPos: number, full: boolean, contiguous = false): Promise<Section | null> {
+	async readSection(
+		startPos: number,
+		full: boolean,
+		contiguous = false,
+		signal?: AbortSignal,
+	): Promise<Section | null> {
 		let endPos = startPos;
 		let currentPos = startPos;
 		const chunks: Uint8Array[] = [];
@@ -925,7 +930,7 @@ export class MpegTsDemuxer extends Demuxer {
 		let randomAccessIndicator = 0;
 
 		while (true) {
-			const packet = await this.readPacket(currentPos);
+			const packet = await this.readPacket(currentPos, signal);
 			currentPos += this.packetStride;
 
 			if (!packet) {
@@ -1020,8 +1025,8 @@ export class MpegTsDemuxer extends Demuxer {
 		};
 	}
 
-	async readPacketHeader(pos: number): Promise<TsPacketHeader | null> {
-		let slice = this.reader.requestSlice(pos, 4);
+	async readPacketHeader(pos: number, signal?: AbortSignal): Promise<TsPacketHeader | null> {
+		let slice = this.reader.requestSlice(pos, 4, signal);
 		if (isThenable(slice)) slice = await slice;
 
 		if (!slice) {
@@ -1055,9 +1060,9 @@ export class MpegTsDemuxer extends Demuxer {
 		};
 	}
 
-	async readPacket(pos: number): Promise<TsPacket | null> {
+	async readPacket(pos: number, signal?: AbortSignal): Promise<TsPacket | null> {
 		// Code in here is duplicated from readPacketHeader for performance reasons
-		let slice = this.reader.requestSlice(pos, TS_PACKET_SIZE);
+		let slice = this.reader.requestSlice(pos, TS_PACKET_SIZE, signal);
 		if (isThenable(slice)) slice = await slice;
 
 		if (!slice) {
@@ -1291,7 +1296,7 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 		const section = this.elementaryStream.firstSection;
 		assert(section);
 
-		const context = new PacketReadingContext(this.elementaryStream, section.startPos);
+		const context = new PacketReadingContext(this.elementaryStream, section.startPos, options._signal);
 		const buffer = new PacketBuffer(this, context);
 
 		const result = await buffer.readNext();
@@ -1313,6 +1318,7 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 			// Remove PacketBuffer access from the old packet, it belongs to the next packet now. Remove it before any
 			// async to prevent races
 			this.packetBuffers.delete(packet);
+			buffer.context.signal = options._signal;
 
 			const result = await buffer.readNext();
 			if (!result) {
@@ -1341,11 +1347,11 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 		let pos = sectionStartPos - demuxer.packetStride;
 
 		while (pesPacketsToRewind > 0 && pos >= demuxer.packetOffset) {
-			const packetHeader = await demuxer.readPacketHeader(pos);
+			const packetHeader = await demuxer.readPacketHeader(pos, options._signal);
 			assert(packetHeader);
 
 			if (packetHeader.pid === this.elementaryStream.pid && packetHeader.payloadUnitStartIndicator === 1) {
-				const pesSection = await demuxer.readSection(pos, false);
+				const pesSection = await demuxer.readSection(pos, false, false, options._signal);
 				assert(pesSection);
 
 				const pesHeader = readPesPacketHeader(demuxer, pesSection, false);
@@ -1358,7 +1364,7 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 			pos -= demuxer.packetStride;
 		}
 
-		const context = new PacketReadingContext(this.elementaryStream, startPos);
+		const context = new PacketReadingContext(this.elementaryStream, startPos, options._signal);
 		buffer = new PacketBuffer(this, context);
 
 		// Advance until we pass the current packet's sequence number
@@ -1424,13 +1430,13 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 			let currentPos = startPos;
 
 			while (currentPos < endPos) {
-				const packetHeader = await demuxer.readPacketHeader(currentPos);
+				const packetHeader = await demuxer.readPacketHeader(currentPos, options._signal);
 				if (!packetHeader) {
 					return null;
 				}
 
 				if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
-					const section = await demuxer.readSection(currentPos, false);
+					const section = await demuxer.readSection(currentPos, false, false, options._signal);
 					if (!section) {
 						return null;
 					}
@@ -1523,7 +1529,7 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 			sectionStartPos: number,
 			predicate: (packet: SuppliedPacket) => boolean,
 		) => {
-			const context = new PacketReadingContext(this.elementaryStream, sectionStartPos);
+			const context = new PacketReadingContext(this.elementaryStream, sectionStartPos, options._signal);
 			const buffer = new PacketBuffer(this, context);
 
 			// Advance until the top-most presentation timestamp crosses or equals searchPts
@@ -1570,13 +1576,13 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 				let currentPos = currentPesHeader.sectionStartPos + demuxer.packetStride;
 
 				while (true) {
-					const packetHeader = await demuxer.readPacketHeader(currentPos);
+					const packetHeader = await demuxer.readPacketHeader(currentPos, options._signal);
 					if (!packetHeader) {
 						break outer; // End of file
 					}
 
 					if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
-						const section = await demuxer.readSection(currentPos, false);
+						const section = await demuxer.readSection(currentPos, false, false, options._signal);
 						if (section) {
 							const nextPesHeader = readPesPacketHeader(demuxer, section, false);
 							if (nextPesHeader && nextPesHeader.pts !== null) {
@@ -1603,13 +1609,13 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 				let pos = currentPesHeader.sectionStartPos - demuxer.packetStride;
 
 				while (pos >= firstPesPacketHeader.sectionStartPos) {
-					const packetHeader = await demuxer.readPacketHeader(pos);
+					const packetHeader = await demuxer.readPacketHeader(pos, options._signal);
 					if (!packetHeader) {
 						break outer;
 					}
 
 					if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
-						const section = await demuxer.readSection(pos, false);
+						const section = await demuxer.readSection(pos, false, false, options._signal);
 						if (section) {
 							const header = readPesPacketHeader(demuxer, section, false);
 							if (header && header.pts !== null) {
@@ -1666,7 +1672,11 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 						if (this.elementaryStream.canBeTrustedWithKeyPackets) {
 							isKeyPacket = pesHeader.randomAccessIndicator === 1;
 						} else {
-							context ??= new PacketReadingContext(this.elementaryStream, pesHeader.sectionStartPos);
+							context ??= new PacketReadingContext(
+								this.elementaryStream,
+								pesHeader.sectionStartPos,
+								options._signal,
+							);
 
 							// Advance to the first packet that starts in this PES packet
 							while (
@@ -1707,13 +1717,13 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 					let currentPos = pesHeader.sectionStartPos + demuxer.packetStride;
 
 					while (true) {
-						const packetHeader = await demuxer.readPacketHeader(currentPos);
+						const packetHeader = await demuxer.readPacketHeader(currentPos, options._signal);
 						if (!packetHeader) {
 							break outer; // End of file
 						}
 
 						if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
-							const section = await demuxer.readSection(currentPos, false);
+							const section = await demuxer.readSection(currentPos, false, false, options._signal);
 							if (section) {
 								const nextPesHeader = readPesPacketHeader(demuxer, section, false);
 
@@ -1740,13 +1750,13 @@ abstract class MpegTsTrackBacking implements InputTrackBacking {
 							let pos = startPesHeader.sectionStartPos - demuxer.packetStride;
 
 							while (pos >= firstPesPacketHeader.sectionStartPos) {
-								const packetHeader = await demuxer.readPacketHeader(pos);
+								const packetHeader = await demuxer.readPacketHeader(pos, options._signal);
 								if (!packetHeader) {
 									break outer;
 								}
 
 								if (packetHeader.pid === pid && packetHeader.payloadUnitStartIndicator === 1) {
-									const section = await demuxer.readSection(pos, false);
+									const section = await demuxer.readSection(pos, false, false, options._signal);
 									if (section) {
 										const header = readPesPacketHeader(demuxer, section, false);
 										if (header && header.pts !== null) {
@@ -1962,7 +1972,10 @@ class PacketReadingContext {
 
 	suppliedPacket: SuppliedPacket | null = null;
 
-	constructor(elementaryStream: ElementaryStream, pesPacketStartPos: number) {
+	signal?: AbortSignal;
+
+	constructor(elementaryStream: ElementaryStream, pesPacketStartPos: number, signal?: AbortSignal) {
+		this.signal = signal;
 		this.elementaryStream = elementaryStream;
 		this.pid = elementaryStream.pid;
 		this.demuxer = elementaryStream.demuxer;
@@ -1985,7 +1998,7 @@ class PacketReadingContext {
 		// Data is taken in one TS packet at a time
 		while (this.endPos < targetEndPos && !this.reachedEnd) {
 			const pos = this.nextTsPacketPos;
-			const packet = await this.demuxer.readPacket(pos);
+			const packet = await this.demuxer.readPacket(pos, this.signal);
 			if (!packet) {
 				this.reachedEnd = true;
 				break;
@@ -2000,7 +2013,7 @@ class PacketReadingContext {
 			if (packet.payloadUnitStartIndicator === 1) {
 				this.isInPesPacket = false;
 
-				const section = await this.demuxer.readSection(pos, false);
+				const section = await this.demuxer.readSection(pos, false, false, this.signal);
 				assert(section);
 
 				const header = readPesPacketHeader(this.demuxer, section, false);

@@ -699,12 +699,12 @@ export class MatroskaDemuxer extends Demuxer {
 		this.currentSegment = null;
 	}
 
-	async readCluster(startPos: number, segment: Segment) {
+	async readCluster(startPos: number, segment: Segment, signal?: AbortSignal) {
 		if (segment.lastReadCluster?.elementStartPos === startPos) {
 			return segment.lastReadCluster;
 		}
 
-		let headerSlice = this.reader.requestSliceRange(startPos, MIN_HEADER_SIZE, MAX_HEADER_SIZE);
+		let headerSlice = this.reader.requestSliceRange(startPos, MIN_HEADER_SIZE, MAX_HEADER_SIZE, signal);
 		if (isThenable(headerSlice)) headerSlice = await headerSlice;
 		assert(headerSlice);
 
@@ -733,7 +733,7 @@ export class MatroskaDemuxer extends Demuxer {
 		}
 
 		// Load the entire cluster, or whatever's left of it in case the file got cut off
-		let dataSlice = this.reader.requestSliceRange(dataStartPos, 0, size);
+		let dataSlice = this.reader.requestSliceRange(dataStartPos, 0, size, signal);
 		if (isThenable(dataSlice)) dataSlice = await dataSlice;
 
 		const cluster: Cluster = {
@@ -2561,6 +2561,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 			searchTimestamp,
 			latestTimestamp,
 			requireKeyFrame,
+			options._signal,
 		);
 		return location && this.fetchPacketInCluster(location.cluster, location.blockIndex, getFrameIndex, options);
 	}
@@ -2660,6 +2661,8 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 				},
 				-Infinity, // Use -Infinity as a search timestamp to avoid using the cues
 				Infinity,
+				false,
+				options._signal,
 			);
 
 			if (nextLocation) {
@@ -2745,6 +2748,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 		latestTimestamp: number,
 		// Whether the match must be a key frame, so that position cache entries without one can be skipped
 		requireKeyFrame = false,
+		signal?: AbortSignal,
 	): Promise<{ cluster: Cluster; blockIndex: number } | null> {
 		const { demuxer, segment, cuePoints, clusterPositionCache } = this.internalTrack;
 
@@ -2835,7 +2839,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 				}
 
 				// Load the header
-				let slice = demuxer.reader.requestSliceRange(currentPos, MIN_HEADER_SIZE, MAX_HEADER_SIZE);
+				let slice = demuxer.reader.requestSliceRange(currentPos, MIN_HEADER_SIZE, MAX_HEADER_SIZE, signal);
 				if (isThenable(slice)) slice = await slice;
 				if (!slice) break;
 
@@ -2876,7 +2880,7 @@ abstract class MatroskaTrackBacking implements InputTrackBacking {
 				const dataStartPos = slice.filePos;
 
 				if (id === EBMLId.Cluster) {
-					currentCluster = await demuxer.readCluster(elementStartPos, segment);
+					currentCluster = await demuxer.readCluster(elementStartPos, segment, signal);
 					// readCluster computes the proper size even if it's undefined in the header, so let's use that
 					// instead
 					size = currentCluster.elementEndPos - dataStartPos;

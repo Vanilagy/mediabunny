@@ -108,7 +108,7 @@ export class Mp3Demuxer extends Demuxer {
 		})();
 	}
 
-	async advanceReader() {
+	async advanceReader(signal?: AbortSignal) {
 		let result: { header: Mp3FrameHeader; startPos: number } | null;
 
 		if (this.lastLoadedPos === 0) {
@@ -122,13 +122,14 @@ export class Mp3Demuxer extends Demuxer {
 				this.lastLoadedPos,
 				this.lastLoadedPos + 2,
 				this.firstFrameHeader,
+				signal,
 			);
 
 			if (!result) {
 				if (this.firstFrameHeader) {
 					// If that's because the frame there has a different sample rate, the stream ends here, since a
 					// track can only have one sample rate
-					let slice = this.reader.requestSlice(this.lastLoadedPos, MP3_FRAME_HEADER_SIZE + 1);
+					let slice = this.reader.requestSlice(this.lastLoadedPos, MP3_FRAME_HEADER_SIZE + 1, signal);
 					if (isThenable(slice)) slice = await slice;
 
 					if (slice) {
@@ -162,13 +163,14 @@ export class Mp3Demuxer extends Demuxer {
 
 		const header = result.header;
 
-		this.lastLoadedPos = result.startPos + header.totalSize - 1; // -1 in case the frame is 1 byte too short
+		// Only advance the shared cursor after the frame reads succeed. A cancelled seek may retry this frame.
+		const endPos = result.startPos + header.totalSize - 1; // -1 in case the frame is 1 byte too short
 
 		// Header frames are checked for on every frame, not just the first, since concatenated MP3 files can have them
 		// mid-stream too
 		const xingOffset = getXingOffset(header.mpegVersionId, header.channel);
 
-		let slice = this.reader.requestSlice(result.startPos + xingOffset, 4);
+		let slice = this.reader.requestSlice(result.startPos + xingOffset, 4, signal);
 		if (isThenable(slice)) slice = await slice;
 		if (slice) {
 			const word = readU32Be(slice);
@@ -218,13 +220,14 @@ export class Mp3Demuxer extends Demuxer {
 					}
 				}
 
+				this.lastLoadedPos = endPos;
 				return;
 			}
 		}
 
 		// Fraunhofer's Layer III encoder writes a VBRI header instead, which always sits 32 bytes past the frame header
 		let vbriSlice = header.layer === 1
-			? this.reader.requestSlice(result.startPos + MP3_FRAME_HEADER_SIZE + 32, 18)
+			? this.reader.requestSlice(result.startPos + MP3_FRAME_HEADER_SIZE + 32, 18, signal)
 			: null;
 		if (isThenable(vbriSlice)) vbriSlice = await vbriSlice;
 		if (vbriSlice) {
@@ -248,6 +251,7 @@ export class Mp3Demuxer extends Demuxer {
 					};
 				}
 
+				this.lastLoadedPos = endPos;
 				return;
 			}
 		}
@@ -265,6 +269,7 @@ export class Mp3Demuxer extends Demuxer {
 			dataSize: header.totalSize,
 		};
 
+		this.lastLoadedPos = endPos;
 		this.loadedSamples.push(sample);
 		this.nextTimestampInSamples += header.audioSamplesInFrame;
 
@@ -499,7 +504,7 @@ class Mp3AudioTrackBacking implements InputAudioTrackBacking {
 		if (options.metadataOnly) {
 			data = PLACEHOLDER_DATA;
 		} else {
-			let slice = this.demuxer.reader.requestSlice(rawSample.dataStart, rawSample.dataSize);
+			let slice = this.demuxer.reader.requestSlice(rawSample.dataStart, rawSample.dataSize, options._signal);
 			if (isThenable(slice)) slice = await slice;
 
 			if (!slice) {
@@ -542,7 +547,7 @@ class Mp3AudioTrackBacking implements InputAudioTrackBacking {
 				nextIndex >= this.demuxer.loadedSamples.length
 				&& !this.demuxer.lastSampleLoaded
 			) {
-				await this.demuxer.advanceReader();
+				await this.demuxer.advanceReader(options._signal);
 			}
 
 			return this.getPacketAtIndex(nextIndex, options);
@@ -581,7 +586,7 @@ class Mp3AudioTrackBacking implements InputAudioTrackBacking {
 				}
 
 				// Otherwise, keep loading data
-				await this.demuxer.advanceReader();
+				await this.demuxer.advanceReader(options._signal);
 			}
 		} finally {
 			release();

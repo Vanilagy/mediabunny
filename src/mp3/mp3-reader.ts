@@ -79,6 +79,7 @@ export const readNextMp3FrameHeader = async (
 	startPos: number,
 	until: number | null,
 	ref: Mp3FrameHeader | null = null,
+	signal?: AbortSignal,
 ): Promise<{
 	header: Mp3FrameHeader;
 	startPos: number;
@@ -91,7 +92,7 @@ export const readNextMp3FrameHeader = async (
 			? Math.min(CHUNK_SIZE, until - currentPos)
 			: CHUNK_SIZE;
 
-		let slice = reader.requestSliceRange(currentPos, MP3_FRAME_HEADER_SIZE, maxLength);
+		let slice = reader.requestSliceRange(currentPos, MP3_FRAME_HEADER_SIZE, maxLength, signal);
 		if (isThenable(slice)) slice = await slice;
 		if (!slice || slice.length < MP3_FRAME_HEADER_SIZE) break;
 

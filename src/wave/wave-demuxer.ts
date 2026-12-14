@@ -561,6 +561,7 @@ class WaveAudioTrackBacking implements InputAudioTrackBacking {
 			return null;
 		}
 
+		const startPos = this.demuxer.dataStart + startOffset;
 		const sizeInBytes = Math.min(PACKET_SIZE_IN_FRAMES * blockSize, this.demuxer.dataSize - startOffset);
 
 		if (fileSize === null) {
@@ -568,7 +569,7 @@ class WaveAudioTrackBacking implements InputAudioTrackBacking {
 			// rely on the headers telling us how large the file is. But, these might be wrong, so let's check if the
 			// requested slice actually exists.
 
-			let slice = this.demuxer.reader.requestSlice(this.demuxer.dataStart + startOffset, sizeInBytes);
+			let slice = this.demuxer.reader.requestSlice(startPos, sizeInBytes, options._signal);
 			if (isThenable(slice)) slice = await slice;
 
 			if (!slice) {
@@ -582,7 +583,7 @@ class WaveAudioTrackBacking implements InputAudioTrackBacking {
 		if (options.metadataOnly) {
 			data = PLACEHOLDER_DATA;
 		} else {
-			let slice = this.demuxer.reader.requestSlice(this.demuxer.dataStart + startOffset, sizeInBytes);
+			let slice = this.demuxer.reader.requestSlice(startPos, sizeInBytes, options._signal);
 			if (isThenable(slice)) slice = await slice;
 			assert(slice);
 

@@ -68,7 +68,12 @@ export class Reader {
 		}
 	}
 
-	requestSliceRange(start: number, minLength: number, maxLength: number): MaybePromise<FileSlice | null> {
+	requestSliceRange(
+		start: number,
+		minLength: number,
+		maxLength: number,
+		signal?: AbortSignal,
+	): MaybePromise<FileSlice | null> {
 		if (this.source._disposed) {
 			throw new InputDisposedError();
 		}
@@ -81,9 +86,10 @@ export class Reader {
 			return this.requestSlice(
 				start,
 				clamp(this.fileSizeNonStrict - start, minLength, maxLength),
+				signal,
 			);
 		} else {
-			const promisedAttempt = this.requestSlice(start, maxLength);
+			const promisedAttempt = this.requestSlice(start, maxLength, signal);
 
 			const handleAttempt = (attempt: FileSlice | null) => {
 				if (attempt) {
@@ -96,6 +102,7 @@ export class Reader {
 				return this.requestSlice(
 					start,
 					clamp(this.fileSizeNonStrict - start, minLength, maxLength),
+					signal,
 				);
 			};
 
