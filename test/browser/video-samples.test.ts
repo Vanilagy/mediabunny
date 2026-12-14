@@ -1,3 +1,5 @@
+/// <reference types="@webgpu/types" />
+
 import { expect, test, vi } from 'vitest';
 import { VideoSample, VideoSampleColorSpace, VideoSampleInit, VideoSampleResource } from '../../src/sample.js';
 import { VideoSampleSource } from '../../src/media-source.js';
