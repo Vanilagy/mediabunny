@@ -56,8 +56,10 @@ import { NullOutputFormat } from './output-format';
 import { EncodedPacket } from './packet';
 import {
 	AudioSample,
+	beginTransformationScope,
 	clampCropRectangle,
 	CropRectangle,
+	endTransformationScope,
 	getBytesPerSample,
 	validateCropRectangle,
 	VideoSample,
@@ -1398,6 +1400,7 @@ export class Conversion {
 			}
 		}
 
+		beginTransformationScope();
 		try {
 			if (!this._executed) {
 				this._executed = true;
@@ -1450,6 +1453,7 @@ export class Conversion {
 				throw error;
 			}
 		} finally {
+			endTransformationScope();
 			options.pauseSignal?.removeEventListener('abort', onPause);
 		}
 
