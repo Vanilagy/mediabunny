@@ -245,14 +245,31 @@ export class EncodedPacketSink {
 	 *
 	 * To ensure that the returned packet is guaranteed to be a real key frame, enable `options.verifyKeyPackets`.
 	 *
+	 * Pass `options.signal` to cancel an obsolete key packet lookup. This is best-effort: supported demuxers
+	 * can interrupt pending range reads, but shared reads and metadata loading may continue.
+	 *
 	 * @param timestamp - The timestamp used for retrieval, in seconds.
 	 */
-	async getKeyPacket(timestamp: number, options: PacketRetrievalOptions = {}): Promise<EncodedPacket | null> {
+	async getKeyPacket(
+		timestamp: number,
+		options: PacketRetrievalOptions & {
+			/** Cancels pending reads for this lookup where the format and source support cancellation. */
+			signal?: AbortSignal;
+		} = {},
+	): Promise<EncodedPacket | null> {
 		validateTimestamp(timestamp);
 		validatePacketRetrievalOptions(options);
 
 		if (this._track.input._disposed) {
 			throw new InputDisposedError();
+		}
+
+		if (options.signal !== undefined) {
+			if (!(options.signal instanceof AbortSignal)) {
+				throw new TypeError('options.signal, when defined, must be an AbortSignal.');
+			}
+			options.signal.throwIfAborted();
+			options = { ...options, _signal: options.signal };
 		}
 
 		if (!options.verifyKeyPackets) {

@@ -722,6 +722,36 @@ test('UrlSource lets a replacement reader reuse a range during a seek', async ()
 	expect(aborted).toBe(false);
 });
 
+test('Cancelling a key packet lookup releases its pending video range', async () => {
+	const started = promiseWithResolvers();
+	const gate = promiseWithResolvers();
+	let seeking = false;
+	const fetchFn = vi.fn(createRangeFetchFn(fs.readFileSync(videoFilePath), {
+		exposeSize: () => true,
+		beforeResponse: () => {
+			if (!seeking) return null;
+			started.resolve();
+			return gate.promise;
+		},
+	}));
+	using input = new Input({
+		source: new UrlSource('https://example.com/video.mp4', { fetchFn, maxCacheSize: 0 }),
+		formats: [MP4],
+	});
+	const sink = new EncodedPacketSink((await input.getPrimaryVideoTrack())!);
+	const controller = new AbortController();
+	seeking = true;
+	const packet = sink.getKeyPacket(Infinity, { signal: controller.signal, verifyKeyPackets: true });
+	await started.promise;
+	const signal = fetchFn.mock.calls.at(-1)![1]!.signal!;
+	controller.abort();
+	await expect(packet).rejects.toBe(controller.signal.reason);
+	await wait(0);
+	expect(signal.aborted).toBe(true);
+	gate.resolve();
+	expect(await sink.getKeyPacket(Infinity)).not.toBeNull();
+});
+
 test('UrlSource queued read with capped responses', async () => {
 	const data = createTestData(4 * 2 ** 20);
 	const source = new UrlSource('https://example.com/file.bin', {
