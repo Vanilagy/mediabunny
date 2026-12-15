@@ -591,7 +591,10 @@ export abstract class BaseMediaSampleSink<
 			const packetSink = this._createPacketSink();
 			const preRollDuration = await this._getPreRollDuration();
 
-			const startPacket = await packetSink.getPacket(startTimestamp, packetRetrievalOptions);
+			// Only the timestamp is needed here. Fetching the payload can delay the keyframe read by a round trip.
+			const startPacket = await packetSink.getPacket(startTimestamp, track.isVideoTrack()
+				? { ...packetRetrievalOptions, metadataOnly: true, verifyKeyPackets: false }
+				: packetRetrievalOptions);
 			const keyPacket = await packetSink.getKeyPacket(
 				(startPacket?.timestamp ?? startTimestamp) - preRollDuration,
 				packetRetrievalOptions,
@@ -803,6 +806,9 @@ export abstract class BaseMediaSampleSink<
 
 			const packetSink = this._createPacketSink();
 			const preRollDuration = await this._getPreRollDuration();
+			const targetOptions = track.isVideoTrack()
+				? { ...retrievalOptions, metadataOnly: true, verifyKeyPackets: false }
+				: retrievalOptions;
 			let lastPacket: EncodedPacket | null = null;
 			let lastTimestamp = -Infinity;
 			let lastKeyPacket: EncodedPacket | null = null;
@@ -871,7 +877,7 @@ export abstract class BaseMediaSampleSink<
 						break;
 					}
 
-					const targetPacket = await packetSink.getPacket(timestamp, retrievalOptions);
+					const targetPacket = await packetSink.getPacket(timestamp, targetOptions);
 					let keyPacket = targetPacket && await packetSink.getKeyPacket(
 						targetPacket.timestamp - preRollDuration,
 						retrievalOptions,
