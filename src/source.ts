@@ -669,6 +669,7 @@ export class BlobSource extends Source {
 	}
 }
 
+const MAX_PREFETCH_EXTENSION = 8 * 2 ** 20; // 8 MiB
 const URL_SOURCE_MIN_LOAD_AMOUNT = 0.5 * 2 ** 20; // 0.5 MiB
 const DEFAULT_RETRY_DELAY
 	= ((previousAttempts, error, src) => {
@@ -980,6 +981,23 @@ export class UrlSource extends PathedSource {
 	}
 
 	/** @internal */
+	_continueRead(start: number, end: number) {
+		const { workers, fileSize, options } = this._orchestrator;
+		if (options.maxWorkerCount === 1 || this._length !== null || this._offset !== 0
+			|| fileSize === null || end > fileSize
+			|| end - start > Math.min(options.maxCacheSize / 2, MAX_PREFETCH_EXTENSION)) {
+			return;
+		}
+
+		// The decoder will walk from the verified keyframe to the requested packet. Keep the response
+		// that delivered the keyframe open without reserving the remaining bytes or starting another fetch.
+		const worker = workers.find(w => w.running && w.startPos <= start && start < w.currentPos);
+		if (worker && worker.targetPos < end) {
+			worker.prefetchEnd = Math.max(worker.prefetchEnd ?? 0, end);
+		}
+	}
+
+	/** @internal */
 	private async _runWorker(worker: ReadWorker) {
 		let consecutiveReadFailures = 0;
 		const rangeEnd = this._length !== null
@@ -1128,7 +1146,14 @@ export class UrlSource extends PathedSource {
 			const responseStartPos = worker.currentPos;
 
 			while (true) {
-				if (worker.currentPos >= worker.targetPos || worker.aborted) {
+				const { prefetchEnd, currentPos } = worker;
+				const { workers, queuedReads } = this._orchestrator;
+				const continuing = prefetchEnd !== undefined
+					&& currentPos >= worker.targetPos && currentPos < prefetchEnd
+					&& queuedReads.length === 0
+					&& !workers.some(w => w !== worker && w.startPos < prefetchEnd && w.targetPos > currentPos)
+					&& !this._orchestrator.hasCachedBytes(currentPos, prefetchEnd);
+				if (worker.aborted || (currentPos >= worker.targetPos && !continuing)) {
 					abortController.abort();
 					this._orchestrator.signalWorkerStoppedRunning(worker);
 
@@ -1140,6 +1165,11 @@ export class UrlSource extends PathedSource {
 				try {
 					readResult = await reader.read();
 				} catch (error) {
+					// A speculative read needs no retry unless a caller extended the target meanwhile.
+					if (continuing && worker.currentPos >= worker.targetPos) {
+						this._orchestrator.signalWorkerStoppedRunning(worker);
+						return;
+					}
 					if (abortController.signal.aborted) {
 						// No need to try to retry
 						throw error;
@@ -2155,14 +2185,12 @@ const PREFETCH_PROFILES = {
 		// is small. Or, we're repeatedly doing a sequential access pattern (common in media files), in which
 		// case we can become more and more confident to prefetch more and more data.
 		for (const worker of workers) {
-			const maxExtensionAmount = 8 * 2 ** 20; // 8 MiB
-
 			// When the read region cross the threshold point, we trigger a prefetch. This point is typically
 			// in the middle of the worker's read region, or a fixed offset from the end if the region has grown
 			// really large.
 			const thresholdPoint = Math.max(
 				(worker.startPos + worker.targetPos) / 2,
-				worker.targetPos - maxExtensionAmount,
+				worker.targetPos - MAX_PREFETCH_EXTENSION,
 			);
 
 			if (closedIntervalsOverlap(
@@ -2171,8 +2199,8 @@ const PREFETCH_PROFILES = {
 			)) {
 				const size = worker.targetPos - worker.startPos;
 
-				// If we extend by maxExtensionAmount
-				const a = Math.ceil((size + 1) / maxExtensionAmount) * maxExtensionAmount;
+				// If we extend by MAX_PREFETCH_EXTENSION
+				const a = Math.ceil((size + 1) / MAX_PREFETCH_EXTENSION) * MAX_PREFETCH_EXTENSION;
 				// If we extend to the next power of 2
 				const b = 2 ** Math.ceil(Math.log2(size + 1));
 
@@ -2212,6 +2240,7 @@ type CacheEntry = {
 };
 
 type ReadWorker = {
+	prefetchEnd?: number;
 	startPos: number;
 	currentPos: number;
 	targetPos: number;
@@ -2759,6 +2788,7 @@ class ReadOrchestrator {
 	}
 
 	signalWorkerStoppedRunning(worker: ReadWorker) {
+		worker.prefetchEnd = undefined;
 		worker.running = false;
 
 		if (!worker.aborted) {
@@ -2790,6 +2820,11 @@ class ReadOrchestrator {
 				pendingSlice.resolve(null);
 			}
 		}
+	}
+
+	hasCachedBytes(start: number, end: number) {
+		const i = binarySearchLessOrEqual(this.cache, end - 1, entry => entry.start);
+		return i !== -1 && this.cache[i]!.end > start;
 	}
 
 	insertIntoCache(entry: CacheEntry) {

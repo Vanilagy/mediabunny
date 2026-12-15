@@ -626,6 +626,22 @@ const makeRamp = (length: number) => {
 	return bytes;
 };
 
+test('UrlSource can keep a keyframe response open through the requested frame', async () => {
+	const data = createTestData(768 * 1024);
+	const fetchFn = vi.fn(createRangeFetchFn(data, { exposeSize: () => true }));
+	const source = new UrlSource('https://example.com/video.mp4', { fetchFn });
+	using ref = source.ref();
+	const reader = new Reader(ref.source);
+
+	// The keyframe arrives first. The decoder won't ask for the rest until after the initial 512 KiB prefetch.
+	expectBytes(await reader.requestSlice(0, 8), data.subarray(0, 8));
+	source._continueRead(0, data.length);
+	await vi.waitFor(() => expect(source._orchestrator.workers.some(w => w.running)).toBe(false));
+
+	expectBytes(await reader.requestSlice(data.length - 8, 8), data.subarray(-8));
+	expect(fetchFn).toHaveBeenCalledTimes(1);
+});
+
 test('UrlSource queued read straddling the end', async () => {
 	const data = createTestData(4 * 2 ** 20);
 	const source = new UrlSource('https://example.com/file.bin', {

@@ -120,6 +120,7 @@ import {
 	readU8,
 	readAscii,
 } from '../reader';
+import { UrlSource } from '../source';
 import { DEFAULT_TRACK_DISPOSITION, MetadataTags, RichImageData, TrackDisposition } from '../metadata';
 import { AC3_SAMPLE_RATES } from '../../shared/ac3-misc';
 import { Bitstream } from '../../shared/bitstream';
@@ -3931,6 +3932,46 @@ class IsobmffVideoTrackBacking extends IsobmffTrackBacking implements InputVideo
 
 	getType() {
 		return 'video' as const;
+	}
+
+	prefetchPackets(first: EncodedPacket, last: EncodedPacket) {
+		const { demuxer, id } = this.internalTrack;
+		const { source } = demuxer.reader;
+		if (!(source instanceof UrlSource) || first.sequenceNumber >= last.sequenceNumber) {
+			return;
+		}
+
+		// Only continue across contiguous video data. Other tracks can be interleaved between chunks.
+		const start = this.packetToSampleIndex.get(first);
+		const end = this.packetToSampleIndex.get(last);
+		if (start !== undefined && end !== undefined) {
+			const table = demuxer.getSampleTableForTrack(this.internalTrack);
+			const from = getSampleInfo(table, start)!.sampleOffset;
+			const to = getSampleInfo(table, end)!.sampleOffset;
+			const size = table.cumulativeSampleSizes
+				? table.cumulativeSampleSizes[end]! - table.cumulativeSampleSizes[start]!
+				: (end - start) * table.sampleSizes[0]!;
+			if (from + size === to) {
+				source._continueRead(from, to + last.byteLength);
+			}
+			return;
+		}
+
+		const a = this.packetToFragmentLocation.get(first);
+		const b = this.packetToFragmentLocation.get(last);
+		if (a && b && a.fragment === b.fragment) {
+			const samples = a.fragment.trackData.get(id)!.samples;
+			const from = samples[a.sampleIndex]!.byteOffset;
+			let to = from;
+			for (let i = a.sampleIndex; i <= b.sampleIndex; i++) {
+				const sample = samples[i]!;
+				if (sample.byteOffset !== to) {
+					return;
+				}
+				to += sample.byteSize;
+			}
+			source._continueRead(from, to);
+		}
 	}
 
 	override getCodec(): VideoCodec | null {

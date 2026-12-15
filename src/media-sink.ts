@@ -591,7 +591,10 @@ export abstract class BaseMediaSampleSink<
 			const packetSink = this._createPacketSink();
 			const preRollDuration = await this._getPreRollDuration();
 
-			const startPacket = await packetSink.getPacket(startTimestamp, packetRetrievalOptions);
+			// Only the timestamp is needed here. Fetching the payload can delay the keyframe read by a round trip.
+			const startPacket = await packetSink.getPacket(startTimestamp, track.isVideoTrack()
+				? { ...packetRetrievalOptions, metadataOnly: true, verifyKeyPackets: false }
+				: packetRetrievalOptions);
 			const keyPacket = await packetSink.getKeyPacket(
 				(startPacket?.timestamp ?? startTimestamp) - preRollDuration,
 				packetRetrievalOptions,
@@ -701,6 +704,7 @@ export abstract class BaseMediaSampleSink<
 	protected mediaSamplesAtTimestamps(
 		timestamps: AnyIterable<number>,
 		options: PacketRetrievalOptions,
+		prefetchSingleFrame = false,
 	): AsyncGenerator<MediaSample | null, void, unknown> {
 		validateAnyIterable(timestamps);
 		const timestampIterator = toAsyncIterator(timestamps);
@@ -803,6 +807,9 @@ export abstract class BaseMediaSampleSink<
 
 			const packetSink = this._createPacketSink();
 			const preRollDuration = await this._getPreRollDuration();
+			const targetOptions = track.isVideoTrack()
+				? { ...retrievalOptions, metadataOnly: true, verifyKeyPackets: false }
+				: retrievalOptions;
 			let lastPacket: EncodedPacket | null = null;
 			let lastTimestamp = -Infinity;
 			let lastKeyPacket: EncodedPacket | null = null;
@@ -871,7 +878,7 @@ export abstract class BaseMediaSampleSink<
 						break;
 					}
 
-					const targetPacket = await packetSink.getPacket(timestamp, retrievalOptions);
+					const targetPacket = await packetSink.getPacket(timestamp, targetOptions);
 					let keyPacket = targetPacket && await packetSink.getKeyPacket(
 						targetPacket.timestamp - preRollDuration,
 						retrievalOptions,
@@ -905,6 +912,10 @@ export abstract class BaseMediaSampleSink<
 					) {
 						if (lastPacket) {
 							await flushDecoder(); // Always flush here, improves decoder compatibility
+						}
+
+						if (prefetchSingleFrame && !terminated && track.isVideoTrack()) {
+							track._backing.prefetchPackets?.(keyPacket, targetPacket);
 						}
 
 						lastKeyPacket = keyPacket;
@@ -2050,7 +2061,7 @@ export class VideoSampleSink extends BaseMediaSampleSink<VideoSample> {
 	async getSample(timestamp: number, options: PacketRetrievalOptions = {}) {
 		validateTimestamp(timestamp);
 
-		for await (const sample of this.mediaSamplesAtTimestamps([timestamp], options)) {
+		for await (const sample of this.mediaSamplesAtTimestamps([timestamp], options, true)) {
 			return sample;
 		}
 		throw new Error('Internal error: Iterator returned nothing.');
