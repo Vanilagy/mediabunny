@@ -1,6 +1,8 @@
 import { expect, test, vi } from 'vitest';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import {
 	ALL_FORMATS,
 	AudioBufferSink,
@@ -463,4 +465,38 @@ test('Timestamp iterator backpressure with single-packet batches', async () => {
 	}
 
 	expect(remainingTimestamps).toEqual(timestamps.slice(1));
+});
+
+test('Timestamp iterator memory stays constant over many timestamps', async () => {
+	setFlagsFromString('--expose-gc');
+	const gc = runInNewContext('gc') as () => void;
+
+	using input = new Input({
+		source: new FilePathSource(path.join(__dirname, '../public/frames.webm')),
+		formats: ALL_FORMATS,
+	});
+
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	const count = 50_000;
+	const timestamps = async function* () {
+		for (let i = 0; i < count; i++) {
+			yield i % 2;
+		}
+	};
+
+	gc();
+	const heapUsedBefore = process.memoryUsage().heapUsed;
+
+	let sampleCount = 0;
+	for await (using sample of new VideoSampleSink(track).samplesAtTimestamps(timestamps())) {
+		void sample;
+
+		if (++sampleCount === count) {
+			gc();
+			const heapUsedAfter = process.memoryUsage().heapUsed;
+			expect((heapUsedAfter - heapUsedBefore) / count).toBeLessThan(100);
+		}
+	}
 });

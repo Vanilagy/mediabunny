@@ -712,7 +712,7 @@ export abstract class BaseMediaSampleSink<
 		let { promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers();
 		let decoderIsFlushed = false;
 		let terminated = false;
-		const { promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers();
+		let { promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers();
 		let decoder: DecoderWrapper<MediaSample> | null = null;
 
 		// This stores errors that are "out of band" in the sense that they didn't occur in the normal flow of this
@@ -860,6 +860,11 @@ export abstract class BaseMediaSampleSink<
 					const nextTimestamp = timestampIterator.next();
 					nextTimestamp.catch(() => {}); // It may lose the race and reject later on
 					const result = await Promise.race([nextTimestamp, terminatedPromise]);
+
+					// Promise.race attaches listeners to every subpromise, so if this promise were singular
+					// (long-lived), we'd slowly be leaking memory until the whole thing is closed.
+					({ promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers());
+
 					if (!result || result.done) {
 						break;
 					}
