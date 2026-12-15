@@ -83,33 +83,63 @@ export abstract class InputFormat {
  */
 export abstract class IsobmffInputFormat extends InputFormat {
 	/** @internal */
-	protected async _getMajorBrand(input: Input) {
-		let slice = input._reader.requestSlice(0, 12);
-		if (isThenable(slice)) slice = await slice;
-		if (!slice) return null;
+	protected async _findMajorBrand(input: Input): Promise<{ majorBrand: string | null } | null> {
+		let pos = 0;
+		for (let iter = 0; iter < 10; iter++) { // Bounded loop
+			let slice = input._reader.requestSlice(pos, 8);
+			if (isThenable(slice)) slice = await slice;
+			if (!slice) return null;
 
-		const size = readU32Be(slice);
-		const fourCc = readAscii(slice, 4);
+			let size = readU32Be(slice);
+			let headerSize = 8;
+			if (size === 1) {
+				let sizeExtensionSlice = input._reader.requestSlice(pos + 8, 8);
+				if (isThenable(sizeExtensionSlice)) sizeExtensionSlice = await sizeExtensionSlice;
+				if (!sizeExtensionSlice) return null;
 
-		if (
-			fourCc !== 'ftyp'
-			&& fourCc !== 'styp' // Segment
-		) {
-			return null;
-		}
-
-		if (size === 1) {
-			// 64-bit size
-			let brandSlice = input._reader.requestSlice(16, 4);
-			if (isThenable(brandSlice)) brandSlice = await brandSlice;
-			if (!brandSlice) {
-				return null;
+				size = readU64Be(sizeExtensionSlice);
+				headerSize = 16;
 			}
 
-			return readAscii(brandSlice, 4);
+			if (size < headerSize) {
+				return null; // Hardly a box is it
+			}
+
+			const fourCc = readAscii(slice, 4);
+			if (
+				fourCc === 'ftyp'
+				|| fourCc === 'styp' // Segment
+			) {
+				let brandSlice = input._reader.requestSlice(pos + headerSize, 4);
+				if (isThenable(brandSlice)) brandSlice = await brandSlice;
+				if (!brandSlice) return null;
+
+				return { majorBrand: readAscii(brandSlice, 4) };
+			} else if (
+				// Seen in HLS for example, or in normal files without an ftyp box
+				fourCc === 'moof'
+				|| fourCc === 'sidx'
+				|| fourCc === 'moov'
+				|| fourCc === 'mdat'
+			) {
+				return { majorBrand: null };
+			} else if (
+				fourCc === 'emsg'
+				|| fourCc === 'prft'
+				|| fourCc === 'free'
+				|| fourCc === 'skip'
+				|| fourCc === 'wide'
+			) {
+				// These are boxes that can appear before the first moof in DASH Media Segments, or before the ftyp,
+				// moov or mdat box. They're a strong signal that this is indeed ISOBMFF, but just to be sure, let's
+				// walk the box structure to make sure it stays sane.
+				pos += size;
+			} else {
+				return null;
+			}
 		}
 
-		return readAscii(slice, 4);
+		return null;
 	}
 
 	/** @internal */
@@ -136,58 +166,8 @@ export abstract class IsobmffInputFormat extends InputFormat {
 export class Mp4InputFormat extends IsobmffInputFormat {
 	/** @internal */
 	async _getMatchPosition(input: Input) {
-		const majorBrand = await this._getMajorBrand(input);
-		if (majorBrand !== null) {
-			return majorBrand !== 'qt  ' ? 0 : null;
-		}
-
-		let pos = 0;
-		for (let iter = 0; iter < 10; iter++) { // Bounded loop
-			let slice = input._reader.requestSlice(pos, 8);
-			if (isThenable(slice)) slice = await slice;
-			if (!slice) return null;
-
-			let size = readU32Be(slice);
-			let headerSize = 8;
-			if (size === 1) {
-				let sizeExtensionSlice = input._reader.requestSlice(pos + 8, 8);
-				if (isThenable(sizeExtensionSlice)) sizeExtensionSlice = await sizeExtensionSlice;
-				if (!sizeExtensionSlice) return null;
-
-				size = readU64Be(sizeExtensionSlice);
-				headerSize = 16;
-			}
-
-			if (size < headerSize) {
-				return null; // Hardly a box is it
-			}
-
-			const fourCc = readAscii(slice, 4);
-			if (
-				// Seen in HLS for example, or in normal files without an ftyp box
-				fourCc === 'moof'
-				|| fourCc === 'sidx'
-				|| fourCc === 'moov'
-				|| fourCc === 'mdat'
-			) {
-				return 0;
-			} else if (
-				fourCc === 'emsg'
-				|| fourCc === 'prft'
-				|| fourCc === 'free'
-				|| fourCc === 'skip'
-				|| fourCc === 'wide'
-			) {
-				// These are boxes that can appear before the first moof in DASH Media Segments, or before the moov or
-				// mdat box in files without ftyp box. They're a strong signal that this is indeed ISOBMFF, but just to
-				// be sure, let's walk the box structure to make sure it stays sane.
-				pos += size;
-			} else {
-				return null;
-			}
-		}
-
-		return null;
+		const result = await this._findMajorBrand(input);
+		return result && result.majorBrand !== 'qt  ' ? 0 : null;
 	}
 
 	get name() {
@@ -210,8 +190,8 @@ export class Mp4InputFormat extends IsobmffInputFormat {
 export class QuickTimeInputFormat extends IsobmffInputFormat {
 	/** @internal */
 	async _getMatchPosition(input: Input) {
-		const majorBrand = await this._getMajorBrand(input);
-		return majorBrand === 'qt  ' ? 0 : null;
+		const result = await this._findMajorBrand(input);
+		return result?.majorBrand === 'qt  ' ? 0 : null;
 	}
 
 	get name() {

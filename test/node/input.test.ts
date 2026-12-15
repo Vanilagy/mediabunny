@@ -99,6 +99,24 @@ test('QuickTime file with a 64-bit ftyp box size', async () => {
 	expect(await input.getFormat()).toBe(QTFF);
 });
 
+test('ISOBMFF with padding before the ftyp box', async () => {
+	for (const [majorBrand, format] of [['isom', MP4], ['qt  ', QTFF]] as const) {
+		const bytes = new Uint8Array(24);
+		const view = new DataView(bytes.buffer);
+		view.setUint32(0, 8);
+		bytes.set(ascii('free'), 4);
+		view.setUint32(8, 16);
+		bytes.set(ascii('ftyp'), 12);
+		bytes.set(ascii(majorBrand), 16);
+
+		using input = new Input({
+			source: new BufferSource(bytes),
+			formats: ALL_FORMATS,
+		});
+		expect(await input.getFormat()).toBe(format);
+	}
+});
+
 test('ISOBMFF without ftyp box', async () => {
 	// Sample offsets are absolute, so instead of removing the ftyp box, we turn it into padding
 	const moovLast = await createMp4File(false); // ftyp mdat moov
