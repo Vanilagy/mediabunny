@@ -206,9 +206,9 @@ type InternalAudioTrack = InternalTrack & {	info: { type: 'audio' } };
 type SampleTable = {
 	sampleTimingEntries: SampleTimingEntry[];
 	sampleCompositionTimeOffsets: SampleCompositionTimeOffsetEntry[];
-	sampleSizes: number[];
+	constantSampleSize: number;
 	sampleCount: number;
-	cumulativeSampleSizes: number[] | null; // At i, the summed size of all samples before sample i
+	cumulativeSampleSizes: Float64Array | null; // At i, the summed size of all samples before sample i
 	keySampleIndices: number[] | null; // Samples that are keyframes
 	chunkOffsets: number[];
 	sampleToChunk: SampleToChunkEntry[];
@@ -622,7 +622,7 @@ export class IsobmffDemuxer extends Demuxer {
 		const sampleTable: SampleTable = {
 			sampleTimingEntries: [],
 			sampleCompositionTimeOffsets: [],
-			sampleSizes: [],
+			constantSampleSize: 0,
 			sampleCount: 0,
 			cumulativeSampleSizes: null,
 			keySampleIndices: null,
@@ -757,7 +757,7 @@ export class IsobmffDemuxer extends Demuxer {
 			}
 
 			sampleTable.sampleTimingEntries = newSampleTimingEntries;
-			sampleTable.sampleSizes = newSampleSizes;
+			sampleTable.cumulativeSampleSizes = cumulativeSizes(newSampleSizes.length, i => newSampleSizes[i]!);
 			sampleTable.sampleCount = newSampleSizes.length;
 		}
 
@@ -812,16 +812,6 @@ export class IsobmffDemuxer extends Demuxer {
 			sampleTable.sortedCompositionTimeOffsets = sortedEntries;
 		} else {
 			// If they're not defined, we can simply use the decode timestamps as presentation timestamps
-		}
-
-		if (sampleTable.sampleSizes.length > 1) {
-			sampleTable.cumulativeSampleSizes = [0];
-
-			for (let i = 0; i < sampleTable.sampleSizes.length; i++) {
-				sampleTable.cumulativeSampleSizes.push(
-					sampleTable.cumulativeSampleSizes[i]! + sampleTable.sampleSizes[i]!,
-				);
-			}
 		}
 
 		return sampleTable;
@@ -2178,12 +2168,14 @@ export class IsobmffDemuxer extends Demuxer {
 				const sampleCount = readU32Be(slice);
 
 				if (sampleSize === 0) {
-					for (let i = 0; i < sampleCount; i++) {
-						const sampleSize = readU32Be(slice);
-						track.sampleTable.sampleSizes.push(sampleSize);
+					const size = sampleCount * 4;
+					if (slice.filePos + size > boxEndPos) {
+						throw new RangeError('Sample sizes exceed the stsz box.');
 					}
+					const view = toDataView(readBytes(slice, size));
+					track.sampleTable.cumulativeSampleSizes = cumulativeSizes(sampleCount, i => view.getUint32(i * 4));
 				} else {
-					track.sampleTable.sampleSizes.push(sampleSize);
+					track.sampleTable.constantSampleSize = sampleSize;
 				}
 
 				track.sampleTable.sampleCount = sampleCount;
@@ -2212,10 +2204,9 @@ export class IsobmffDemuxer extends Demuxer {
 				const bytes = readBytes(slice, Math.ceil(sampleCount * fieldSize / 8));
 				const bitstream = new Bitstream(bytes);
 
-				for (let i = 0; i < sampleCount; i++) {
-					const sampleSize = bitstream.readBits(fieldSize);
-					track.sampleTable.sampleSizes.push(sampleSize);
-				}
+				track.sampleTable.cumulativeSampleSizes = cumulativeSizes(
+					sampleCount, () => bitstream.readBits(fieldSize),
+				);
 
 				track.sampleTable.sampleCount = sampleCount;
 			}; break;
@@ -4183,7 +4174,6 @@ const getSampleInfo = (sampleTable: SampleTable, sampleIndex: number): SampleInf
 		presentationTimestamp += offsetEntry.offset;
 	}
 
-	const sampleSize = sampleTable.sampleSizes[Math.min(sampleIndex, sampleTable.sampleSizes.length - 1)]!;
 	const chunkEntryIndex = binarySearchLessOrEqual(sampleTable.sampleToChunk, sampleIndex, x => x.startSampleIndex);
 	const chunkEntry = sampleTable.sampleToChunk[chunkEntryIndex]!;
 
@@ -4194,12 +4184,14 @@ const getSampleInfo = (sampleTable: SampleTable, sampleIndex: number): SampleInf
 	const startSampleIndexOfChunk = chunkEntry.startSampleIndex
 		+ (chunkIndex - chunkEntry.startChunkIndex) * chunkEntry.samplesPerChunk;
 	let sampleOffset = chunkOffset;
+	let sampleSize = sampleTable.constantSampleSize;
+	const offsets = sampleTable.cumulativeSampleSizes;
 
-	if (sampleTable.sampleSizes.length === 1) {
-		sampleOffset += sampleSize * (sampleIndex - startSampleIndexOfChunk);
+	if (offsets) {
+		sampleSize = offsets[sampleIndex + 1]! - offsets[sampleIndex]!;
+		sampleOffset += offsets[sampleIndex]! - offsets[startSampleIndexOfChunk]!;
 	} else {
-		sampleOffset += sampleTable.cumulativeSampleSizes![sampleIndex]!
-			- sampleTable.cumulativeSampleSizes![startSampleIndexOfChunk]!;
+		sampleOffset += sampleSize * (sampleIndex - startSampleIndexOfChunk);
 	}
 
 	let duration = timingEntry.delta;
@@ -4383,6 +4375,17 @@ const applySpsPixelAspectRatio = (track: InternalTrack, pixelAspectRatio: Ration
 		info.squarePixelWidth = info.width;
 		info.squarePixelHeight = Math.round(info.height * den / num);
 	}
+};
+
+// Adjacent offsets also give the individual sample sizes. Use doubles for totals beyond 4 GiB.
+const cumulativeSizes = (count: number, sizeAt: (index: number) => number) => {
+	const offsets = new Float64Array(count + 1);
+	let total = 0;
+	for (let i = 0; i < count; i++) {
+		total += sizeAt(i);
+		offsets[i + 1] = total;
+	}
+	return offsets;
 };
 
 const capEntryCounts = (entries: { startIndex: number; count: number }[], sampleCount: number) => {
