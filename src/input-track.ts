@@ -618,6 +618,7 @@ const toValidatedPredicate = <T extends InputTrack>(
 };
 
 export interface InputVideoTrackBacking extends InputTrackBacking {
+	prefetchPackets?(first: EncodedPacket, last: EncodedPacket): void;
 	getType(): 'video';
 	getCodec(): MaybePromise<VideoCodec | null>;
 	getCodedWidth(): MaybePromise<number>;

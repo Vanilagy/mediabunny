@@ -704,6 +704,7 @@ export abstract class BaseMediaSampleSink<
 	protected mediaSamplesAtTimestamps(
 		timestamps: AnyIterable<number>,
 		options: PacketRetrievalOptions,
+		prefetchSingleFrame = false,
 	): AsyncGenerator<MediaSample | null, void, unknown> {
 		validateAnyIterable(timestamps);
 		const timestampIterator = toAsyncIterator(timestamps);
@@ -911,6 +912,10 @@ export abstract class BaseMediaSampleSink<
 					) {
 						if (lastPacket) {
 							await flushDecoder(); // Always flush here, improves decoder compatibility
+						}
+
+						if (prefetchSingleFrame && !terminated && track.isVideoTrack()) {
+							track._backing.prefetchPackets?.(keyPacket, targetPacket);
 						}
 
 						lastKeyPacket = keyPacket;
@@ -2056,7 +2061,7 @@ export class VideoSampleSink extends BaseMediaSampleSink<VideoSample> {
 	async getSample(timestamp: number, options: PacketRetrievalOptions = {}) {
 		validateTimestamp(timestamp);
 
-		for await (const sample of this.mediaSamplesAtTimestamps([timestamp], options)) {
+		for await (const sample of this.mediaSamplesAtTimestamps([timestamp], options, true)) {
 			return sample;
 		}
 		throw new Error('Internal error: Iterator returned nothing.');
