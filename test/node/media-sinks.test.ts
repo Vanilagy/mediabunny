@@ -99,7 +99,7 @@ class FakeAudioDecoder extends CustomAudioDecoder {
 	closed = false;
 
 	static override supports(codec: AudioCodec) {
-		return codec === 'flac';
+		return codec === 'flac' || codec === 'opus';
 	}
 
 	init() {
@@ -498,5 +498,48 @@ test('Timestamp iterator memory stays constant over many timestamps', { timeout:
 			const heapUsedAfter = process.memoryUsage().heapUsed;
 			expect((heapUsedAfter - heapUsedBefore) / count).toBeLessThan(100);
 		}
+	}
+});
+
+test('Pre-roll reaching back from the target packet, not the query timestamp', async () => {
+	const output = new Output({
+		format: new MkvOutputFormat(),
+		target: new BufferTarget(),
+	});
+	const source = new EncodedAudioPacketSource('opus');
+	output.addAudioTrack(source);
+	await output.start();
+
+	const meta = {
+		decoderConfig: {
+			codec: 'opus',
+			numberOfChannels: 1,
+			sampleRate: 48000,
+		},
+	};
+	// 30 ms packets don't line up with the 400 ms pre-roll
+	for (let i = 0; i < 40; i++) {
+		await source.add(new EncodedPacket(new Uint8Array(1), 'key', 0.03 * i, 0.03), i === 0 ? meta : undefined);
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryAudioTrack();
+	assert(track);
+
+	// The target packet starts at 0.93, so decoding starts at 0.51, not at 0.54 as 0.95 - 0.4 would give
+	const sink = new AudioSampleSink(track);
+	for (const iterator of [sink.samples(0.95), sink.samplesAtTimestamps([0.95])]) {
+		const { value: sample } = await iterator.next();
+		assert(sample);
+		sample.close();
+		await iterator.return();
+
+		const decoder = last(decoders);
+		assert(decoder instanceof FakeAudioDecoder);
+		expect(decoder.samples[0]!.timestamp).toBeCloseTo(0.51);
 	}
 });

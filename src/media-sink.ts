@@ -592,11 +592,13 @@ export abstract class BaseMediaSampleSink<
 			const packetSink = this._createPacketSink();
 			const preRollDuration = await this._getPreRollDuration();
 
-			const startPacket = await packetSink.getPacket(startTimestamp, packetRetrievalOptions);
-			const keyPacket = await packetSink.getKeyPacket(
-				(startPacket?.timestamp ?? startTimestamp) - preRollDuration,
+			const { keyPacket: startKeyPacket } = await getTargetAndKeyPacket(
+				packetSink,
+				startTimestamp,
+				preRollDuration,
 				packetRetrievalOptions,
-			) ?? await packetSink.getFirstKeyPacket(packetRetrievalOptions);
+			);
+			const keyPacket = startKeyPacket ?? await packetSink.getFirstKeyPacket(packetRetrievalOptions);
 
 			let currentPacket: EncodedPacket | null = keyPacket;
 
@@ -876,11 +878,14 @@ export abstract class BaseMediaSampleSink<
 						break;
 					}
 
-					const targetPacket = await packetSink.getPacket(timestamp, retrievalOptions);
-					let keyPacket = targetPacket && await packetSink.getKeyPacket(
-						targetPacket.timestamp - preRollDuration,
+					const lookup = await getTargetAndKeyPacket(
+						packetSink,
+						timestamp,
+						preRollDuration,
 						retrievalOptions,
 					);
+					const targetPacket = lookup.targetPacket;
+					let keyPacket = lookup.keyPacket;
 					if (targetPacket && !keyPacket) {
 						// The track doesn't reach back far enough for the full pre-roll, so this is the best we can do
 						const firstKeyPacket = await packetSink.getFirstKeyPacket(retrievalOptions);
@@ -994,6 +999,32 @@ export abstract class BaseMediaSampleSink<
 		};
 	}
 }
+
+const getTargetAndKeyPacket = async (
+	packetSink: EncodedPacketSink,
+	timestamp: number,
+	preRollDuration: number,
+	options: PacketRetrievalOptions,
+) => {
+	// We look these up at the same time to avoid a serial dependency
+	const [targetPacket, keyPacket] = await Promise.all([
+		packetSink.getPacket(timestamp, options),
+		packetSink.getKeyPacket(timestamp - preRollDuration, options),
+	]);
+
+	if (targetPacket && keyPacket && keyPacket.timestamp > targetPacket.timestamp - preRollDuration) {
+		// It doesn't cover the target's full pre-roll, so look it up again properly
+		return {
+			targetPacket,
+			keyPacket: await packetSink.getKeyPacket(targetPacket.timestamp - preRollDuration, options),
+		};
+	}
+
+	return {
+		targetPacket,
+		keyPacket,
+	};
+};
 
 class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 	decoder: VideoDecoder | null = null;
