@@ -160,9 +160,17 @@ test('Timestamp iterator closes its decoder when an idle input is disposed', asy
 	await testDecoderClosed(sink => sink.samplesAtTimestamps(QUERY_TIMESTAMPS), 'idleDispose');
 });
 
+test('Range iterator closes its decoder on a decoder error while idle', async () => {
+	await testDecoderClosed(sink => sink.samples(), 'idleDecoderError');
+});
+
+test('Timestamp iterator closes its decoder on a decoder error while idle', async () => {
+	await testDecoderClosed(sink => sink.samplesAtTimestamps(QUERY_TIMESTAMPS), 'idleDecoderError');
+});
+
 const testDecoderClosed = async (
 	createIterator: (sink: VideoSampleSink) => AsyncGenerator<VideoSample | null, void, unknown>,
-	cause: 'dispose' | 'decoderError' | 'throw' | 'idleDispose',
+	cause: 'dispose' | 'decoderError' | 'throw' | 'idleDispose' | 'idleDecoderError',
 ) => {
 	using input = new Input({
 		source: new FilePathSource(path.join(__dirname, '../public/frames.webm')),
@@ -191,6 +199,14 @@ const testDecoderClosed = async (
 		input.dispose();
 		// Returning the iterator before this assertion would mask the leak.
 		await vi.waitFor(() => expect(decoder.closed).toBe(true)).finally(() => iterator.return());
+		return;
+	}
+
+	if (cause === 'idleDecoderError') {
+		decoder.onError(new Error('Decoding failed'));
+		await vi.waitFor(() => expect(decoder.closed).toBe(true));
+		await expect(iterator.next()).rejects.toThrow('Decoding failed');
+		expect(await iterator.next()).toEqual({ value: undefined, done: true });
 		return;
 	}
 

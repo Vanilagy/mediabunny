@@ -580,10 +580,11 @@ export abstract class BaseMediaSampleSink<
 					({ promise: queueNotEmpty, resolve: onQueueNotEmpty } = promiseWithResolvers());
 				}
 			}, (error) => {
-				if (!hasOutOfBandError) {
+				if (!terminated) {
 					outOfBandError = error;
 					hasOutOfBandError = true;
-					onQueueNotEmpty();
+					terminate();
+					closeSamples();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -641,10 +642,11 @@ export abstract class BaseMediaSampleSink<
 			decoderIsFlushed = true;
 			onQueueNotEmpty(); // To unstuck (unstick?) the generator
 		})().catch((error) => {
-			if (!hasOutOfBandError) {
+			if (!terminated) {
 				outOfBandError = error;
 				hasOutOfBandError = true;
-				onQueueNotEmpty();
+				terminate();
+				closeSamples();
 			}
 		}).finally(() => {
 			track.input._disposeCallbacks.delete(terminate);
@@ -664,12 +666,11 @@ export abstract class BaseMediaSampleSink<
 						terminate();
 						closeSamples();
 						throw new InputDisposedError();
+					} else if (hasOutOfBandError) {
+						hasOutOfBandError = false;
+						throw outOfBandError;
 					} else if (terminated) {
 						return { value: undefined, done: true };
-					} else if (hasOutOfBandError) {
-						terminate();
-						closeSamples();
-						throw outOfBandError;
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift()!;
 						onQueueDequeue();
@@ -793,10 +794,11 @@ export abstract class BaseMediaSampleSink<
 				emitHeldSample(heldSampleUses);
 				heldSample = sample;
 			}, (error) => {
-				if (!hasOutOfBandError) {
+				if (!terminated) {
 					outOfBandError = error;
 					hasOutOfBandError = true;
-					onQueueNotEmpty();
+					terminate();
+					closeSamples();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -930,10 +932,11 @@ export abstract class BaseMediaSampleSink<
 			decoderIsFlushed = true;
 			onQueueNotEmpty(); // To unstuck the generator
 		})().catch((error) => {
-			if (!hasOutOfBandError) {
+			if (!terminated) {
 				outOfBandError = error;
 				hasOutOfBandError = true;
-				onQueueNotEmpty();
+				terminate();
+				closeSamples();
 			}
 		}).finally(() => {
 			track.input._disposeCallbacks.delete(terminate);
@@ -953,12 +956,11 @@ export abstract class BaseMediaSampleSink<
 						terminate();
 						closeSamples();
 						throw new InputDisposedError();
+					} else if (hasOutOfBandError) {
+						hasOutOfBandError = false;
+						throw outOfBandError;
 					} else if (terminated) {
 						return { value: undefined, done: true };
-					} else if (hasOutOfBandError) {
-						terminate();
-						closeSamples();
-						throw outOfBandError;
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift();
 						assert(value !== undefined);
