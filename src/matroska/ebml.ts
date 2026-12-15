@@ -695,6 +695,14 @@ export const readElementSize = (slice: FileSlice): number | undefined | null => 
 export const readElementHeader = (slice: FileSlice) => {
 	assert(slice.remainingLength >= MIN_HEADER_SIZE);
 
+	// When both marker bits are set, the ID and size are one byte each. Common in CuePoints.
+	const idByte = slice.bytes[slice.bufferPos]!;
+	const sizeByte = slice.bytes[slice.bufferPos + 1]!;
+	if (idByte >= 0x80 && sizeByte >= 0x80) {
+		slice.skip(2);
+		return { id: idByte, size: sizeByte === 0xff ? undefined : sizeByte & 0x7f };
+	}
+
 	const id = readElementId(slice);
 	if (id === null) {
 		return null;
