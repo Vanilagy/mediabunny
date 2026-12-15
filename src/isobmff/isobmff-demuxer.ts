@@ -1351,9 +1351,17 @@ export class IsobmffDemuxer extends Demuxer {
 							: lowercaseBoxName;
 						track.frmaCodecString = null;
 
-						if (codecName === 'avc1' || codecName === 'avc3') {
+						if (
+							codecName === 'avc1' // AVC, parameter sets only in avcC
+							|| codecName === 'avc3' // AVC, parameter sets in avcC and possibly in-band too
+							|| codecName === 'aivx' // XAVC Intra with parameter sets in-band
+							|| codecName === 'xalg' // XAVC Long GOP
+							|| codecName === 'avlg' // Panasonic AVC-LongG
+						) {
 							track.info.codec = 'avc';
-							track.info.avcType = codecName === 'avc1' ? 1 : 3;
+							track.info.avcType = codecName === 'avc3' || codecName === 'aivx'
+								? 3
+								: 1;
 						} else if (codecName === 'hvc1' || codecName === 'hev1') {
 							track.info.codec = 'hevc';
 							track.info.hevcType = codecName;
