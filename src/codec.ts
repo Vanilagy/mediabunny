@@ -904,7 +904,10 @@ export const getAudioPreRollDuration = (codec: AudioCodec, decoderConfig: AudioD
 				throw new Error('Invalid AAC sampling frequency index.');
 			}
 
-			return audioSpecificConfig.frameLength / audioSpecificConfig.coreSampleRate;
+			const frameCount = audioSpecificConfig.sbrPresent
+				? 3 // SBR state reaches further back than the core's MDCT overlap
+				: 1;
+			return frameCount * audioSpecificConfig.frameLength / audioSpecificConfig.coreSampleRate;
 		}
 
 		case 'opus': {

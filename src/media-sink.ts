@@ -580,10 +580,11 @@ export abstract class BaseMediaSampleSink<
 					({ promise: queueNotEmpty, resolve: onQueueNotEmpty } = promiseWithResolvers());
 				}
 			}, (error) => {
-				if (!hasOutOfBandError) {
+				if (!terminated) {
 					outOfBandError = error;
 					hasOutOfBandError = true;
-					onQueueNotEmpty();
+					terminate();
+					closeSamples();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -591,11 +592,13 @@ export abstract class BaseMediaSampleSink<
 			const packetSink = this._createPacketSink();
 			const preRollDuration = await this._getPreRollDuration();
 
-			const startPacket = await packetSink.getPacket(startTimestamp, packetRetrievalOptions);
-			const keyPacket = await packetSink.getKeyPacket(
-				(startPacket?.timestamp ?? startTimestamp) - preRollDuration,
+			const { keyPacket: startKeyPacket } = await getTargetAndKeyPacket(
+				packetSink,
+				startTimestamp,
+				preRollDuration,
 				packetRetrievalOptions,
-			) ?? await packetSink.getFirstKeyPacket(packetRetrievalOptions);
+			);
+			const keyPacket = startKeyPacket ?? await packetSink.getFirstKeyPacket(packetRetrievalOptions);
 
 			let currentPacket: EncodedPacket | null = keyPacket;
 
@@ -641,10 +644,11 @@ export abstract class BaseMediaSampleSink<
 			decoderIsFlushed = true;
 			onQueueNotEmpty(); // To unstuck (unstick?) the generator
 		})().catch((error) => {
-			if (!hasOutOfBandError) {
+			if (!terminated) {
 				outOfBandError = error;
 				hasOutOfBandError = true;
-				onQueueNotEmpty();
+				terminate();
+				closeSamples();
 			}
 		}).finally(() => {
 			track.input._disposeCallbacks.delete(terminate);
@@ -664,12 +668,11 @@ export abstract class BaseMediaSampleSink<
 						terminate();
 						closeSamples();
 						throw new InputDisposedError();
+					} else if (hasOutOfBandError) {
+						hasOutOfBandError = false;
+						throw outOfBandError;
 					} else if (terminated) {
 						return { value: undefined, done: true };
-					} else if (hasOutOfBandError) {
-						terminate();
-						closeSamples();
-						throw outOfBandError;
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift()!;
 						onQueueDequeue();
@@ -711,7 +714,7 @@ export abstract class BaseMediaSampleSink<
 		let { promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers();
 		let decoderIsFlushed = false;
 		let terminated = false;
-		const { promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers();
+		let { promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers();
 		let decoder: DecoderWrapper<MediaSample> | null = null;
 
 		// This stores errors that are "out of band" in the sense that they didn't occur in the normal flow of this
@@ -793,10 +796,11 @@ export abstract class BaseMediaSampleSink<
 				emitHeldSample(heldSampleUses);
 				heldSample = sample;
 			}, (error) => {
-				if (!hasOutOfBandError) {
+				if (!terminated) {
 					outOfBandError = error;
 					hasOutOfBandError = true;
-					onQueueNotEmpty();
+					terminate();
+					closeSamples();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -818,12 +822,8 @@ export abstract class BaseMediaSampleSink<
 
 				// Continue where we left off, or start at the current key packet
 				let currentPacket = lastDecodedPacket;
-				if (!currentPacket) {
-					currentPacket = lastKeyPacket;
-					decoder.decode(currentPacket);
-				}
 
-				while (currentPacket.sequenceNumber < maxSequenceNumber) {
+				while (!currentPacket || currentPacket.sequenceNumber < maxSequenceNumber) {
 					while (sampleQueue.length + decoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE && !terminated) {
 						({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
 						await queueDequeue;
@@ -833,7 +833,9 @@ export abstract class BaseMediaSampleSink<
 						break;
 					}
 
-					const nextPacket = await packetSink.getNextPacket(currentPacket, retrievalOptions);
+					const nextPacket = currentPacket
+						? await packetSink.getNextPacket(currentPacket, retrievalOptions)
+						: lastKeyPacket;
 					if (!nextPacket) {
 						throw new Error('Internal error: couldn\'t get next packet when one was expected.');
 					}
@@ -860,6 +862,11 @@ export abstract class BaseMediaSampleSink<
 					const nextTimestamp = timestampIterator.next();
 					nextTimestamp.catch(() => {}); // It may lose the race and reject later on
 					const result = await Promise.race([nextTimestamp, terminatedPromise]);
+
+					// Promise.race attaches listeners to every subpromise, so if this promise were singular
+					// (long-lived), we'd slowly be leaking memory until the whole thing is closed.
+					({ promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers());
+
 					if (!result || result.done) {
 						break;
 					}
@@ -871,11 +878,14 @@ export abstract class BaseMediaSampleSink<
 						break;
 					}
 
-					const targetPacket = await packetSink.getPacket(timestamp, retrievalOptions);
-					let keyPacket = targetPacket && await packetSink.getKeyPacket(
-						targetPacket.timestamp - preRollDuration,
+					const lookup = await getTargetAndKeyPacket(
+						packetSink,
+						timestamp,
+						preRollDuration,
 						retrievalOptions,
 					);
+					const targetPacket = lookup.targetPacket;
+					let keyPacket = lookup.keyPacket;
 					if (targetPacket && !keyPacket) {
 						// The track doesn't reach back far enough for the full pre-roll, so this is the best we can do
 						const firstKeyPacket = await packetSink.getFirstKeyPacket(retrievalOptions);
@@ -932,10 +942,11 @@ export abstract class BaseMediaSampleSink<
 			decoderIsFlushed = true;
 			onQueueNotEmpty(); // To unstuck the generator
 		})().catch((error) => {
-			if (!hasOutOfBandError) {
+			if (!terminated) {
 				outOfBandError = error;
 				hasOutOfBandError = true;
-				onQueueNotEmpty();
+				terminate();
+				closeSamples();
 			}
 		}).finally(() => {
 			track.input._disposeCallbacks.delete(terminate);
@@ -955,12 +966,11 @@ export abstract class BaseMediaSampleSink<
 						terminate();
 						closeSamples();
 						throw new InputDisposedError();
+					} else if (hasOutOfBandError) {
+						hasOutOfBandError = false;
+						throw outOfBandError;
 					} else if (terminated) {
 						return { value: undefined, done: true };
-					} else if (hasOutOfBandError) {
-						terminate();
-						closeSamples();
-						throw outOfBandError;
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift();
 						assert(value !== undefined);
@@ -989,6 +999,32 @@ export abstract class BaseMediaSampleSink<
 		};
 	}
 }
+
+const getTargetAndKeyPacket = async (
+	packetSink: EncodedPacketSink,
+	timestamp: number,
+	preRollDuration: number,
+	options: PacketRetrievalOptions,
+) => {
+	// We look these up at the same time to avoid a serial dependency
+	const [targetPacket, keyPacket] = await Promise.all([
+		packetSink.getPacket(timestamp, options),
+		packetSink.getKeyPacket(timestamp - preRollDuration, options),
+	]);
+
+	if (targetPacket && keyPacket && keyPacket.timestamp > targetPacket.timestamp - preRollDuration) {
+		// It doesn't cover the target's full pre-roll, so look it up again properly
+		return {
+			targetPacket,
+			keyPacket: await packetSink.getKeyPacket(targetPacket.timestamp - preRollDuration, options),
+		};
+	}
+
+	return {
+		targetPacket,
+		keyPacket,
+	};
+};
 
 class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 	decoder: VideoDecoder | null = null;

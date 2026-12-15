@@ -1351,9 +1351,17 @@ export class IsobmffDemuxer extends Demuxer {
 							: lowercaseBoxName;
 						track.frmaCodecString = null;
 
-						if (codecName === 'avc1' || codecName === 'avc3') {
+						if (
+							codecName === 'avc1' // AVC, parameter sets only in avcC
+							|| codecName === 'avc3' // AVC, parameter sets in avcC and possibly in-band too
+							|| codecName === 'aivx' // XAVC Intra with parameter sets in-band
+							|| codecName === 'xalg' // XAVC Long GOP
+							|| codecName === 'avlg' // Panasonic AVC-LongG
+						) {
 							track.info.codec = 'avc';
-							track.info.avcType = codecName === 'avc1' ? 1 : 3;
+							track.info.avcType = codecName === 'avc3' || codecName === 'aivx'
+								? 3
+								: 1;
 						} else if (codecName === 'hvc1' || codecName === 'hev1') {
 							track.info.codec = 'hevc';
 							track.info.hevcType = codecName;
@@ -3242,6 +3250,7 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 	}>();
 
 	nextEac3Frames = new WeakMap<EncodedPacket, EncodedPacket>();
+	inFileSampleCount: number | null = null;
 
 	constructor(public internalTrack: InternalTrack) {}
 
@@ -3352,16 +3361,18 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 
 	async getPacket(timestamp: number, options: PacketRetrievalOptions) {
 		const timestampInTimescale = this.mapTimestampIntoTimescale(timestamp);
-
-		const sampleTable = this.internalTrack.demuxer.getSampleTableForTrack(this.internalTrack);
-		const sampleIndex = getSampleIndexForTimestamp(sampleTable, timestampInTimescale);
-		const regularPacket = await this.fetchPacketForSampleIndex(sampleIndex, options, timestampInTimescale);
+		const regularPacket = await this.fetchPacketForTimestamp(
+			timestampInTimescale,
+			options,
+			getSampleIndexForTimestamp,
+		);
 
 		if (!this.internalTrack.demuxer.isFragmented) {
 			return regularPacket;
 		}
 
-		const fragmentedPacket = await this.performFragmentedLookup(
+		const fileSizeWasKnown = this.internalTrack.demuxer.reader.fileSize !== null;
+		const lookUpFragmentedPacket = () => this.performFragmentedLookup(
 			null,
 			(fragment) => {
 				const trackData = fragment.trackData.get(this.internalTrack.id);
@@ -3369,11 +3380,19 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 					return { sampleIndex: -1, correctSampleFound: false };
 				}
 
-				const index = binarySearchLessOrEqual(
+				let index = binarySearchLessOrEqual(
 					trackData.presentationTimestamps,
 					timestampInTimescale,
 					x => x.presentationTimestamp,
 				);
+				while (index !== -1) {
+					const sample = trackData.samples[trackData.presentationTimestamps[index]!.sampleIndex]!;
+					if (this.isFragmentSampleInFile(sample)) {
+						break;
+					}
+
+					index--;
+				}
 
 				const sampleIndex = index !== -1 ? trackData.presentationTimestamps[index]!.sampleIndex : -1;
 				const correctSampleFound = index !== -1 && timestampInTimescale < trackData.endTimestamp;
@@ -3384,6 +3403,12 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			timestampInTimescale,
 			options,
 		);
+
+		let fragmentedPacket = await lookUpFragmentedPacket();
+		if (!fragmentedPacket && !fileSizeWasKnown && this.internalTrack.demuxer.reader.fileSize !== null) {
+			// The lookup may have settled on a cut-off sample before running into the end of the file
+			fragmentedPacket = await lookUpFragmentedPacket();
+		}
 
 		if (!regularPacket || !fragmentedPacket) {
 			return regularPacket ?? fragmentedPacket;
@@ -3453,15 +3478,18 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 	async getKeyPacket(timestamp: number, options: PacketRetrievalOptions) {
 		const timestampInTimescale = this.mapTimestampIntoTimescale(timestamp);
 
-		const sampleTable = this.internalTrack.demuxer.getSampleTableForTrack(this.internalTrack);
-		const sampleIndex = getKeyframeSampleIndexForTimestamp(sampleTable, timestampInTimescale);
-		const regularPacket = await this.fetchPacketForSampleIndex(sampleIndex, options, timestampInTimescale);
+		const regularPacket = await this.fetchPacketForTimestamp(
+			timestampInTimescale,
+			options,
+			getKeyframeSampleIndexForTimestamp,
+		);
 
 		if (!this.internalTrack.demuxer.isFragmented) {
 			return regularPacket;
 		}
 
-		const fragmentedPacket = await this.performFragmentedLookup(
+		const fileSizeWasKnown = this.internalTrack.demuxer.reader.fileSize !== null;
+		const lookUpFragmentedPacket = () => this.performFragmentedLookup(
 			null,
 			(fragment) => {
 				const trackData = fragment.trackData.get(this.internalTrack.id);
@@ -3471,7 +3499,9 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 
 				const index = findLastIndex(trackData.presentationTimestamps, (x) => {
 					const sample = trackData.samples[x.sampleIndex]!;
-					return sample.isKeyFrame && x.presentationTimestamp <= timestampInTimescale;
+					return sample.isKeyFrame
+						&& x.presentationTimestamp <= timestampInTimescale
+						&& this.isFragmentSampleInFile(sample);
 				});
 
 				const sampleIndex = index !== -1 ? trackData.presentationTimestamps[index]!.sampleIndex : -1;
@@ -3484,6 +3514,12 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			options,
 			true,
 		);
+
+		let fragmentedPacket = await lookUpFragmentedPacket();
+		if (!fragmentedPacket && !fileSizeWasKnown && this.internalTrack.demuxer.reader.fileSize !== null) {
+			// The lookup may have settled on a cut-off sample before running into the end of the file
+			fragmentedPacket = await lookUpFragmentedPacket();
+		}
 
 		if (!regularPacket || !fragmentedPacket) {
 			return regularPacket ?? fragmentedPacket;
@@ -3572,6 +3608,29 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 			-Infinity, // Use -Infinity as a search timestamp to avoid using the lookup entries
 			Infinity,
 			options,
+		);
+	}
+
+	private async fetchPacketForTimestamp(
+		timestampInTimescale: number,
+		options: PacketRetrievalOptions,
+		getSampleIndex: typeof getSampleIndexForTimestamp,
+	) {
+		const sampleTable = this.internalTrack.demuxer.getSampleTableForTrack(this.internalTrack);
+		const sampleIndex = getSampleIndex(sampleTable, timestampInTimescale, sampleTable.sampleCount);
+		const packet = await this.fetchPacketForSampleIndex(sampleIndex, options, timestampInTimescale);
+
+		const fileSize = this.internalTrack.demuxer.reader.fileSize;
+		if (packet || sampleIndex === -1 || fileSize === null) {
+			return packet;
+		}
+
+		// The sample got cut off by the end of the file, so fall back to the best one that's still in
+		this.inFileSampleCount ??= getInFileSampleCount(sampleTable, fileSize);
+		return this.fetchPacketForSampleIndex(
+			getSampleIndex(sampleTable, timestampInTimescale, this.inFileSampleCount),
+			options,
+			timestampInTimescale,
 		);
 	}
 
@@ -3667,9 +3726,8 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 		const fragmentSample = trackData.samples[sampleIndex];
 		assert(fragmentSample);
 
-		const fileSize = this.internalTrack.demuxer.reader.fileSize;
-		if (fileSize !== null && fragmentSample.byteOffset + fragmentSample.byteSize > fileSize) {
-			return null; // Data is definitely outside
+		if (!this.isFragmentSampleInFile(fragmentSample)) {
+			return null;
 		}
 
 		let data: Uint8Array;
@@ -3718,6 +3776,11 @@ abstract class IsobmffTrackBacking implements InputTrackBacking {
 		this.packetToFragmentLocation.set(packet, { fragment, sampleIndex });
 
 		return packet;
+	}
+
+	private isFragmentSampleInFile(sample: FragmentTrackSample) {
+		const fileSize = this.internalTrack.demuxer.reader.fileSize;
+		return fileSize === null || sample.byteOffset + sample.byteSize <= fileSize;
 	}
 
 	/** Looks for a packet in the fragments while trying to load as few fragments as possible to retrieve it. */
@@ -4111,9 +4174,10 @@ class IsobmffAudioTrackBacking extends IsobmffTrackBacking implements InputAudio
 	}
 }
 
-const getSampleIndexForTimestamp = (sampleTable: SampleTable, timescaleUnits: number) => {
+// Only the first sampleCount samples are considered
+const getSampleIndexForTimestamp = (sampleTable: SampleTable, timescaleUnits: number, sampleCount: number) => {
 	if (sampleTable.sortedCompositionTimeOffsets) {
-		return performPresentationTimeLookup(sampleTable, timescaleUnits, false);
+		return performPresentationTimeLookup(sampleTable, timescaleUnits, false, sampleCount);
 	} else {
 		const index = binarySearchLessOrEqual(
 			sampleTable.sampleTimingEntries,
@@ -4125,32 +4189,52 @@ const getSampleIndexForTimestamp = (sampleTable: SampleTable, timescaleUnits: nu
 		}
 
 		const entry = sampleTable.sampleTimingEntries[index]!;
-		if (entry.delta === 0) {
-			return entry.startIndex + entry.count - 1; // All samples share the same timestamp
-		}
-
-		return entry.startIndex
-			+ Math.min(
+		const sampleIndex = entry.delta === 0
+			? entry.startIndex + entry.count - 1 // All samples share the same timestamp
+			: entry.startIndex + Math.min(
 				Math.floor((timescaleUnits - entry.startDecodeTimestamp) / entry.delta),
 				entry.count - 1,
 			);
+
+		return Math.min(sampleIndex, sampleCount - 1);
 	}
 };
 
-const getKeyframeSampleIndexForTimestamp = (sampleTable: SampleTable, timescaleUnits: number) => {
+const getKeyframeSampleIndexForTimestamp = (sampleTable: SampleTable, timescaleUnits: number, sampleCount: number) => {
 	if (!sampleTable.keySampleIndices) {
 		// Every sample is a keyframe
-		return getSampleIndexForTimestamp(sampleTable, timescaleUnits);
+		return getSampleIndexForTimestamp(sampleTable, timescaleUnits, sampleCount);
 	}
 
 	if (sampleTable.sortedCompositionTimeOffsets) {
-		return performPresentationTimeLookup(sampleTable, timescaleUnits, true);
+		return performPresentationTimeLookup(sampleTable, timescaleUnits, true, sampleCount);
 	} else {
-		const sampleIndex = getSampleIndexForTimestamp(sampleTable, timescaleUnits);
+		const sampleIndex = getSampleIndexForTimestamp(sampleTable, timescaleUnits, sampleCount);
 
 		const index = binarySearchLessOrEqual(sampleTable.keySampleIndices, sampleIndex, x => x);
 		return sampleTable.keySampleIndices[index] ?? -1;
 	}
+};
+
+// The number of leading samples whose data lies within the file. The data comes in decode order, so we can binary
+// search.
+const getInFileSampleCount = (sampleTable: SampleTable, fileSize: number) => {
+	let low = 0;
+	let high = sampleTable.sampleCount;
+
+	while (low < high) {
+		const mid = Math.floor((low + high) / 2);
+		const sampleInfo = getSampleInfo(sampleTable, mid);
+		assert(sampleInfo);
+
+		if (sampleInfo.sampleOffset + sampleInfo.sampleSize <= fileSize) {
+			low = mid + 1;
+		} else {
+			high = mid;
+		}
+	}
+
+	return low;
 };
 
 type SampleInfo = {
@@ -4228,6 +4312,7 @@ const performPresentationTimeLookup = (
 	sampleTable: SampleTable,
 	timestamp: number,
 	keyFramesOnly: boolean,
+	sampleCount: number,
 ) => {
 	const entries = sampleTable.sortedCompositionTimeOffsets!;
 	let bestSampleIndex = -1;
@@ -4241,9 +4326,12 @@ const performPresentationTimeLookup = (
 			break;
 		}
 
-		let sampleIndex = entry.lastTimestamp <= timestamp
-			? entry.startIndex + entry.count - 1
-			: findFirstSampleInEntry(sampleTable, entry, (_, otherTimestamp) => otherTimestamp > timestamp) - 1;
+		let sampleIndex = Math.min(
+			entry.lastTimestamp <= timestamp
+				? entry.startIndex + entry.count - 1
+				: findFirstSampleInEntry(sampleTable, entry, (_, otherTimestamp) => otherTimestamp > timestamp) - 1,
+			sampleCount - 1,
+		);
 		if (keyFramesOnly) {
 			const keySampleIndex = binarySearchLessOrEqual(sampleTable.keySampleIndices!, sampleIndex, x => x);
 			sampleIndex = sampleTable.keySampleIndices![keySampleIndex] ?? -1;

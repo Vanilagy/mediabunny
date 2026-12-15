@@ -1,6 +1,8 @@
 import { expect, test, vi } from 'vitest';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import {
 	ALL_FORMATS,
 	AudioBufferSink,
@@ -14,6 +16,7 @@ import {
 	EncodedAudioPacketSource,
 	EncodedPacket,
 	EncodedPacketSink,
+	EncodedVideoPacketSource,
 	FilePathSource,
 	Input,
 	InputAudioTrack,
@@ -96,7 +99,7 @@ class FakeAudioDecoder extends CustomAudioDecoder {
 	closed = false;
 
 	static override supports(codec: AudioCodec) {
-		return codec === 'flac';
+		return codec === 'flac' || codec === 'opus';
 	}
 
 	init() {
@@ -159,9 +162,17 @@ test('Timestamp iterator closes its decoder when an idle input is disposed', asy
 	await testDecoderClosed(sink => sink.samplesAtTimestamps(QUERY_TIMESTAMPS), 'idleDispose');
 });
 
+test('Range iterator closes its decoder on a decoder error while idle', async () => {
+	await testDecoderClosed(sink => sink.samples(), 'idleDecoderError');
+});
+
+test('Timestamp iterator closes its decoder on a decoder error while idle', async () => {
+	await testDecoderClosed(sink => sink.samplesAtTimestamps(QUERY_TIMESTAMPS), 'idleDecoderError');
+});
+
 const testDecoderClosed = async (
 	createIterator: (sink: VideoSampleSink) => AsyncGenerator<VideoSample | null, void, unknown>,
-	cause: 'dispose' | 'decoderError' | 'throw' | 'idleDispose',
+	cause: 'dispose' | 'decoderError' | 'throw' | 'idleDispose' | 'idleDecoderError',
 ) => {
 	using input = new Input({
 		source: new FilePathSource(path.join(__dirname, '../public/frames.webm')),
@@ -190,6 +201,14 @@ const testDecoderClosed = async (
 		input.dispose();
 		// Returning the iterator before this assertion would mask the leak.
 		await vi.waitFor(() => expect(decoder.closed).toBe(true)).finally(() => iterator.return());
+		return;
+	}
+
+	if (cause === 'idleDecoderError') {
+		decoder.onError(new Error('Decoding failed'));
+		await vi.waitFor(() => expect(decoder.closed).toBe(true));
+		await expect(iterator.next()).rejects.toThrow('Decoding failed');
+		expect(await iterator.next()).toEqual({ value: undefined, done: true });
 		return;
 	}
 
@@ -392,4 +411,135 @@ test('PCM packets smaller than a frame', async () => {
 	}
 
 	expect(frameCounts).toEqual([480, 480]);
+});
+
+test('Timestamp iterator backpressure with single-packet batches', async () => {
+	const output = new Output({
+		format: new MkvOutputFormat(),
+		target: new BufferTarget(),
+	});
+	const source = new EncodedVideoPacketSource('vp9');
+	output.addVideoTrack(source);
+	await output.start();
+
+	const meta = {
+		decoderConfig: {
+			codec: 'vp09.00.10.08',
+			codedWidth: 1,
+			codedHeight: 1,
+		},
+	};
+	for (let i = 0; i < 20; i++) {
+		await source.add(new EncodedPacket(new Uint8Array(1), 'key', i, 1), i === 0 ? meta : undefined);
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	// Skipping every other key packet makes each timestamp start a new batch of just its key packet
+	const timestamps = Array.from({ length: 10 }, (_, i) => 2 * i);
+	const iterator = new VideoSampleSink(track).samplesAtTimestamps(timestamps);
+	const { value: sample } = await iterator.next();
+	assert(sample);
+	sample.close();
+
+	const decoder = last(decoders);
+	assert(decoder instanceof FakeVideoDecoder);
+	let decodedCount = -1;
+	while (decoder.decodedCount !== decodedCount) {
+		decodedCount = decoder.decodedCount;
+		await new Promise(resolve => setTimeout(resolve, 50));
+	}
+
+	expect(decoder.decodedCount).toBe(5);
+
+	const remainingTimestamps: number[] = [];
+	for await (using sample of iterator) {
+		assert(sample);
+		remainingTimestamps.push(sample.timestamp);
+	}
+
+	expect(remainingTimestamps).toEqual(timestamps.slice(1));
+});
+
+test('Timestamp iterator memory stays constant over many timestamps', { timeout: 15_000 }, async () => {
+	setFlagsFromString('--expose-gc');
+	const gc = runInNewContext('gc') as () => void;
+
+	using input = new Input({
+		source: new FilePathSource(path.join(__dirname, '../public/frames.webm')),
+		formats: ALL_FORMATS,
+	});
+
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	const count = 50_000;
+	const timestamps = async function* () {
+		for (let i = 0; i < count; i++) {
+			yield i % 2;
+		}
+	};
+
+	gc();
+	const heapUsedBefore = process.memoryUsage().heapUsed;
+
+	let sampleCount = 0;
+	for await (using sample of new VideoSampleSink(track).samplesAtTimestamps(timestamps())) {
+		void sample;
+
+		if (++sampleCount === count) {
+			gc();
+			const heapUsedAfter = process.memoryUsage().heapUsed;
+			expect((heapUsedAfter - heapUsedBefore) / count).toBeLessThan(100);
+		}
+	}
+});
+
+test('Pre-roll reaching back from the target packet, not the query timestamp', async () => {
+	const output = new Output({
+		format: new MkvOutputFormat(),
+		target: new BufferTarget(),
+	});
+	const source = new EncodedAudioPacketSource('opus');
+	output.addAudioTrack(source);
+	await output.start();
+
+	const meta = {
+		decoderConfig: {
+			codec: 'opus',
+			numberOfChannels: 1,
+			sampleRate: 48000,
+		},
+	};
+	// 30 ms packets don't line up with the 400 ms pre-roll
+	for (let i = 0; i < 40; i++) {
+		await source.add(new EncodedPacket(new Uint8Array(1), 'key', 0.03 * i, 0.03), i === 0 ? meta : undefined);
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryAudioTrack();
+	assert(track);
+
+	// The target packet starts at 0.93, so decoding starts at 0.51, not at 0.54 as 0.95 - 0.4 would give
+	const sink = new AudioSampleSink(track);
+	for (const iterator of [sink.samples(0.95), sink.samplesAtTimestamps([0.95])]) {
+		const { value: sample } = await iterator.next();
+		assert(sample);
+		sample.close();
+		await iterator.return();
+
+		const decoder = last(decoders);
+		assert(decoder instanceof FakeAudioDecoder);
+		expect(decoder.samples[0]!.timestamp).toBeCloseTo(0.51);
+	}
 });

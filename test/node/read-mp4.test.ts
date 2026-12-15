@@ -184,6 +184,8 @@ test('HE-AAC v2 audio config is parsed correctly', async () => {
 	expect(decoderConfig.sampleRate).toBe(44100);
 	expect(decoderConfig.numberOfChannels).toBe(2);
 	expect([...toUint8Array(decoderConfig.description!)]).toEqual([0xeb, 0x8a, 0x08, 0x00]);
+
+	expect(await track.getPreRollDuration()).toBe(3 * 1024 / 22050);
 });
 
 test('iTunSMPB priming offset', async () => {
@@ -848,3 +850,26 @@ const u16 = (value: number) => [(value >>> 8) & 0xff, value & 0xff];
 const u8 = (value: number) => [value & 0xff];
 const ascii = (text: string) => [...text].map(char => char.charCodeAt(0));
 const zeros = (length: number) => new Uint8Array(length);
+
+test('QuickTime AVC sample entry types', async () => {
+	const file = readFileSync(path.join(__dirname, '..', 'public/annex-b.mp4'));
+
+	for (const [sampleEntryType, codecString] of [
+		['aivx', 'avc3.424028'],
+		['xalg', 'avc1.424028'],
+		['avlg', 'avc1.424028'],
+	] as const) {
+		// Renames the compatible brand in the ftyp box too, which doesn't matter
+		const patchedFile = Buffer.from(file.toString('latin1').replaceAll('avc1', sampleEntryType), 'latin1');
+		using input = new Input({
+			source: new BufferSource(patchedFile),
+			formats: ALL_FORMATS,
+		});
+
+		const track = await input.getPrimaryVideoTrack();
+		assert(track);
+
+		expect(await track.getCodec()).toBe('avc');
+		expect((await track.getDecoderConfig())?.codec).toBe(codecString);
+	}
+});

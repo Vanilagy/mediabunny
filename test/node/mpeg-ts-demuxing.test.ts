@@ -1677,3 +1677,34 @@ test('Duration of the last video packet with B-frames', async () => {
 	expect(seekedPacket!.sequenceNumber).toBe(lastPacket!.sequenceNumber);
 	expect(seekedPacket!.duration).toBe(lastPacket!.duration);
 });
+
+test('Starting in the middle of a packet', async () => {
+	const buffer = await fs.promises.readFile(path.join(__dirname, '../public/0.ts'));
+
+	using input = new Input({
+		source: new BufferSource(buffer),
+		formats: ALL_FORMATS,
+	});
+	using cutInput = new Input({
+		// The tail of a packet from the middle of the file
+		source: new BufferSource(Buffer.concat([buffer.subarray(100 * 188 + 50, 101 * 188), buffer])),
+		formats: ALL_FORMATS,
+	});
+	expect(await cutInput.getFormat()).toBe(MPEG_TS);
+
+	const sink = new EncodedPacketSink((await input.getPrimaryVideoTrack())!);
+	const cutSink = new EncodedPacketSink((await cutInput.getPrimaryVideoTrack())!);
+
+	const timestamps: number[] = [];
+	for await (const packet of sink.packets(undefined, undefined, { metadataOnly: true })) {
+		timestamps.push(packet.timestamp);
+	}
+
+	const cutTimestamps: number[] = [];
+	for await (const packet of cutSink.packets(undefined, undefined, { metadataOnly: true })) {
+		cutTimestamps.push(packet.timestamp);
+	}
+
+	expect(cutTimestamps).toEqual(timestamps);
+	expect((await cutSink.getPacket(12.5))!.timestamp).toBe((await sink.getPacket(12.5))!.timestamp);
+});
