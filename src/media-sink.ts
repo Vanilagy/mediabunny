@@ -818,12 +818,8 @@ export abstract class BaseMediaSampleSink<
 
 				// Continue where we left off, or start at the current key packet
 				let currentPacket = lastDecodedPacket;
-				if (!currentPacket) {
-					currentPacket = lastKeyPacket;
-					decoder.decode(currentPacket);
-				}
 
-				while (currentPacket.sequenceNumber < maxSequenceNumber) {
+				while (!currentPacket || currentPacket.sequenceNumber < maxSequenceNumber) {
 					while (sampleQueue.length + decoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE && !terminated) {
 						({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
 						await queueDequeue;
@@ -833,7 +829,9 @@ export abstract class BaseMediaSampleSink<
 						break;
 					}
 
-					const nextPacket = await packetSink.getNextPacket(currentPacket, retrievalOptions);
+					const nextPacket = currentPacket
+						? await packetSink.getNextPacket(currentPacket, retrievalOptions)
+						: lastKeyPacket;
 					if (!nextPacket) {
 						throw new Error('Internal error: couldn\'t get next packet when one was expected.');
 					}

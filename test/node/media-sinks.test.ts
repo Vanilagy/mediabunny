@@ -14,6 +14,7 @@ import {
 	EncodedAudioPacketSource,
 	EncodedPacket,
 	EncodedPacketSink,
+	EncodedVideoPacketSource,
 	FilePathSource,
 	Input,
 	InputAudioTrack,
@@ -392,4 +393,58 @@ test('PCM packets smaller than a frame', async () => {
 	}
 
 	expect(frameCounts).toEqual([480, 480]);
+});
+
+test('Timestamp iterator backpressure with single-packet batches', async () => {
+	const output = new Output({
+		format: new MkvOutputFormat(),
+		target: new BufferTarget(),
+	});
+	const source = new EncodedVideoPacketSource('vp9');
+	output.addVideoTrack(source);
+	await output.start();
+
+	const meta = {
+		decoderConfig: {
+			codec: 'vp09.00.10.08',
+			codedWidth: 1,
+			codedHeight: 1,
+		},
+	};
+	for (let i = 0; i < 20; i++) {
+		await source.add(new EncodedPacket(new Uint8Array(1), 'key', i, 1), i === 0 ? meta : undefined);
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+
+	// Skipping every other key packet makes each timestamp start a new batch of just its key packet
+	const timestamps = Array.from({ length: 10 }, (_, i) => 2 * i);
+	const iterator = new VideoSampleSink(track).samplesAtTimestamps(timestamps);
+	const { value: sample } = await iterator.next();
+	assert(sample);
+	sample.close();
+
+	const decoder = last(decoders);
+	assert(decoder instanceof FakeVideoDecoder);
+	let decodedCount = -1;
+	while (decoder.decodedCount !== decodedCount) {
+		decodedCount = decoder.decodedCount;
+		await new Promise(resolve => setTimeout(resolve, 50));
+	}
+
+	expect(decoder.decodedCount).toBe(5);
+
+	const remainingTimestamps: number[] = [];
+	for await (using sample of iterator) {
+		assert(sample);
+		remainingTimestamps.push(sample.timestamp);
+	}
+
+	expect(remainingTimestamps).toEqual(timestamps.slice(1));
 });
