@@ -184,6 +184,8 @@ test('HE-AAC v2 audio config is parsed correctly', async () => {
 	expect(decoderConfig.sampleRate).toBe(44100);
 	expect(decoderConfig.numberOfChannels).toBe(2);
 	expect([...toUint8Array(decoderConfig.description!)]).toEqual([0xeb, 0x8a, 0x08, 0x00]);
+
+	expect(await track.getPreRollDuration()).toBe(3 * 1024 / 22050);
 });
 
 test('iTunSMPB priming offset', async () => {

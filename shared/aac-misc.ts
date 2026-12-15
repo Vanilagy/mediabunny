@@ -17,6 +17,7 @@ export type AacAudioSpecificConfig = {
 	outputSampleRate: number | null;
 	outputNumberOfChannels: number | null;
 	frameLength: number; // In samples at the core sample rate
+	sbrPresent: boolean;
 	programConfigElement: AacProgramConfigElement | null;
 };
 
@@ -74,6 +75,7 @@ export const parseAacAudioSpecificConfig = (bytes: Uint8Array | null): AacAudioS
 	}
 
 	let coreObjectType = objectType;
+	let sbrPresent = objectType === 5 || objectType === 29;
 	let psPresent = false;
 	let outputSampleRate = sampleRate;
 
@@ -118,6 +120,7 @@ export const parseAacAudioSpecificConfig = (bytes: Uint8Array | null): AacAudioS
 			}
 
 			if (readAacObjectType(bitstream) === 5 && bitstream.readBits(1)) {
+				sbrPresent = true;
 				outputSampleRate = readAacSamplingFrequency(bitstream).sampleRate;
 
 				if (bitstream.getBitsLeft() > 11 && bitstream.readBits(11) === 0x548) {
@@ -145,6 +148,7 @@ export const parseAacAudioSpecificConfig = (bytes: Uint8Array | null): AacAudioS
 			? 2
 			: numberOfChannels,
 		frameLength,
+		sbrPresent,
 		programConfigElement,
 	};
 };
