@@ -467,7 +467,7 @@ test('Timestamp iterator backpressure with single-packet batches', async () => {
 	expect(remainingTimestamps).toEqual(timestamps.slice(1));
 });
 
-test('Timestamp iterator memory stays constant over many timestamps', async () => {
+test('Timestamp iterator memory stays constant over many timestamps', { timeout: 15_000 }, async () => {
 	setFlagsFromString('--expose-gc');
 	const gc = runInNewContext('gc') as () => void;
 

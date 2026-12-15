@@ -144,7 +144,10 @@ export class AdtsDemuxer extends Demuxer {
 			return;
 		}
 
-		if (this.reader.fileSize !== null && header.startPos + header.frameLength > this.reader.fileSize) {
+		// The file size may not be known yet, so check for the frame's last byte directly
+		let frameEndSlice = this.reader.requestSlice(header.startPos + header.frameLength - 1, 1);
+		if (isThenable(frameEndSlice)) frameEndSlice = await frameEndSlice;
+		if (!frameEndSlice) {
 			// Frame doesn't fit in the rest of the file
 			this.lastSampleLoaded = true;
 			return;
