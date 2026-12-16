@@ -704,6 +704,7 @@ export abstract class BaseMediaSampleSink<
 	protected mediaSamplesAtTimestamps(
 		timestamps: AnyIterable<number>,
 		options: PacketRetrievalOptions,
+		singleVideoSeek = false,
 	): AsyncGenerator<MediaSample | null, void, unknown> {
 		validateAnyIterable(timestamps);
 		const timestampIterator = toAsyncIterator(timestamps);
@@ -816,6 +817,14 @@ export abstract class BaseMediaSampleSink<
 			// frame and goes until this sequence number.
 			let maxSequenceNumber = -1;
 
+			// A batch may still need an earlier picture in presentation order. Only skip pre-roll for getSample().
+			const hevcDecoder = singleVideoSeek && decoder instanceof VideoDecoderWrapper
+				&& decoder.decoder && decoder.codec === 'hevc' && decoder.decoderConfig.description
+				&& decoder.decoderConfig.description.byteLength >= 23
+				&& this._track instanceof InputVideoTrack && !await this._track.canBeTransparent()
+				? decoder
+				: null;
+
 			const decodePackets = async () => {
 				assert(lastKeyPacket);
 				assert(decoder);
@@ -840,7 +849,13 @@ export abstract class BaseMediaSampleSink<
 						throw new Error('Internal error: couldn\'t get next packet when one was expected.');
 					}
 
-					decoder.decode(nextPacket);
+					if (
+						!hevcDecoder || nextPacket.sequenceNumber >= maxSequenceNumber
+						|| nextPacket.type !== 'delta' || nextPacket.sideData.alpha
+						|| !hevcDecoder.isHevcNonReferencePicture(nextPacket.data)
+					) {
+						decoder.decode(nextPacket);
+					}
 					currentPacket = nextPacket;
 				}
 
@@ -1436,6 +1451,24 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 		}
 
 		return false;
+	}
+
+	// Only skip complete length-prefixed packets made entirely of base-layer TRAIL_N slices.
+	// Keep parameter sets, supplemental information, leading pictures and mixed packets.
+	isHevcNonReferencePicture(data: Uint8Array) {
+		let end = 0;
+		for (const { offset, length } of iterateHevcNalUnits(data, this.decoderConfig)) {
+			end = offset + length;
+			if (length < 3 || end > data.length) {
+				return false;
+			}
+
+			// forbidden_zero_bit, nal_unit_type and nuh_layer_id must be zero. nuh_temporal_id_plus1 must not.
+			if (data[offset] !== 0 || data[offset + 1]! < 1 || data[offset + 1]! > 7) {
+				return false;
+			}
+		}
+		return end > 0 && end === data.length;
 	}
 
 	/** Handler for the WebCodecs VideoDecoder for ironing out browser differences. */
@@ -2086,7 +2119,7 @@ export class VideoSampleSink extends BaseMediaSampleSink<VideoSample> {
 	async getSample(timestamp: number, options: PacketRetrievalOptions = {}) {
 		validateTimestamp(timestamp);
 
-		for await (const sample of this.mediaSamplesAtTimestamps([timestamp], options)) {
+		for await (const sample of this.mediaSamplesAtTimestamps([timestamp], options, true)) {
 			return sample;
 		}
 		throw new Error('Internal error: Iterator returned nothing.');
