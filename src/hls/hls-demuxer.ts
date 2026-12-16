@@ -615,7 +615,7 @@ export class HlsDemuxer extends Demuxer {
 
 		promise = (async () => {
 			// All playlists share their media's timestamps within a discontinuity, so the reference playlist alone
-			// defines global timestamps. For the reference track, the first packet of any discontinuity lands exactly
+			// defines global timestamps. For the reference track, the first packet of a discontinuity normally lands
 			// on the timestamp of the discontinuity's first segment. This ensures that time starts at 0 (unless
 			// PDT is used) and that discontinuities don't mess with overall timestamp continuity.
 			const referenceSegmentedInput = this.getReferenceSegmentedInput();
@@ -639,6 +639,16 @@ export class HlsDemuxer extends Demuxer {
 			const firstTimestamp = await getReferenceFirstTimestamp(input);
 			if (firstTimestamp === null) {
 				throw new Error('The reference playlist\'s segment contains no media.');
+			}
+
+			// In audio-only fMP4, an edit list can put AAC priming packets before presentation time zero.
+			// Align the presentation start with the segment so seeking to it skips the priming audio.
+			if (firstTimestamp < 0 && (await input.getFormat())._isIsobmff) {
+				const tracks = await input.getTracks();
+				const codecs = await Promise.all(tracks.map(track => track.getCodec()));
+				if (codecs.every(codec => codec === 'aac')) {
+					return segment.timestamp - rawTimestampOffset;
+				}
 			}
 
 			return segment.timestamp - (rawTimestampOffset + firstTimestamp);

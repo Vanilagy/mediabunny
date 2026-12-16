@@ -1736,6 +1736,64 @@ const createHlsInput = (playlists: Record<string, string>, rootPath = 'master.m3
 	formats: HLS_FORMATS,
 });
 
+test.concurrent.each([1, 2])('Audio-only fMP4 retains AAC priming with %i track(s)', async (count) => {
+	const target = new BufferTarget();
+	let offset = 0;
+	const output = new Output({
+		target,
+		format: new Mp4OutputFormat({
+			fastStart: 'fragmented',
+			onMoof: (_, position) => { offset = position; },
+		}),
+	});
+	const sources = Array.from({ length: count }, () => new EncodedAudioPacketSource('aac'));
+	for (const source of sources) {
+		output.addAudioTrack(source);
+	}
+	await output.start();
+
+	const duration = 1024 / 48000;
+	const decoderConfig = {
+		codec: 'mp4a.40.2',
+		sampleRate: 48000,
+		numberOfChannels: 2,
+		description: Uint8Array.of(0x11, 0x90),
+	};
+	for (let i = -1; i <= 1; i++) {
+		// Offset the second track by half a packet to check that both share one presentation timeline.
+		await Promise.all(sources.map((source, index) => source.add(
+			new EncodedPacket(Uint8Array.of(i + 1), 'key', (i + index / 2) * duration, duration),
+			{ decoderConfig },
+		)));
+	}
+	await output.finalize();
+
+	const bytes = new Uint8Array(target.buffer!);
+	const playlist = `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="audio.m4a",BYTERANGE="${offset}@0"
+#EXTINF:${(count === 1 ? 2 : 2.5) * duration},
+#EXT-X-BYTERANGE:${bytes.length - offset}@${offset}
+audio.m4a
+#EXT-X-ENDLIST
+`;
+	using input = createInputFromFiles(new Map([
+		['audio.m4a', bytes],
+		['audio.m3u8', new TextEncoder().encode(playlist)],
+	]), 'audio.m3u8');
+	const tracks = await input.getAudioTracks();
+	expect(tracks).toHaveLength(count);
+	const sink = new EncodedPacketSink(tracks[0]!);
+	expect((await sink.getPacket(0))?.data).toEqual(Uint8Array.of(1));
+	expect(await collectTimestamps(sink)).toEqual([-duration, 0, duration]);
+	if (count === 2) {
+		const second = new EncodedPacketSink(tracks[1]!);
+		expect((await second.getPacket(0))?.data).toEqual(Uint8Array.of(0));
+		expect(await collectTimestamps(second)).toEqual([-512 / 48000, 512 / 48000, 1536 / 48000]);
+	}
+});
+
 test.concurrent('Sparse muxed fMP4 segments with large timestamps', async () => {
 	const files = await writeHls({
 		segmentFormat: new Mp4OutputFormat({ fastStart: 'fragmented' }),
