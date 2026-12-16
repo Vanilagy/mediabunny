@@ -20,7 +20,7 @@ import {
 } from './input-track';
 import { PacketRetrievalOptions } from './media-sink';
 import { arrayCount, assert, MaybePromise, roundIfAlmostInteger, roundToDivisor } from './misc';
-import { EncodedPacket } from './packet';
+import { AudioPresentationWindow, EncodedPacket } from './packet';
 
 export type SegmentedInputMetadata = {
 	name: string | null;
@@ -48,6 +48,7 @@ export type Segment = {
 	 */
 	unixEpochTimestamp: number | null;
 	discontinuityNumber: number;
+	audioWindow?: AudioPresentationWindow;
 	initSegment: Segment | null;
 };
 
@@ -388,6 +389,10 @@ class SegmentedInputInputTrackBacking implements InputTrackBacking {
 			// monotonically increasing sequence numbers across segments.
 			sequenceNumber: Math.floor(1e8 * segmentTimestampRelativeToFirst) + packet.sequenceNumber,
 		});
+
+		if (segment.audioWindow && track.type === 'audio') {
+			modified._audioWindow = segment.audioWindow;
+		}
 
 		this.packetInfos.set(modified, {
 			segment,

@@ -304,6 +304,18 @@ export class HlsSegmentedInput extends SegmentedInput {
 						lastProgramDateTimeSeconds,
 					};
 
+					// Keep a single presentation window per discontinuity, including across live updates.
+					const previous = this.segments[this.segments.length - 1];
+					if (previous && previous.discontinuityNumber === segment.discontinuityNumber) {
+						segment.audioWindow = previous.audioWindow;
+					} else {
+						if (previous) {
+							const end = previous.timestamp + previous.duration;
+							previous.audioWindow!.end = Math.min(segment.timestamp, end);
+						}
+						segment.audioWindow = { start: previous ? segment.timestamp : -Infinity, end: Infinity };
+					}
+
 					currentFirstSegment ??= segment;
 					accumulatedTime += nextSegmentDuration;
 					if (accumulatedUnixTime !== null) {
@@ -528,6 +540,10 @@ export class HlsSegmentedInput extends SegmentedInput {
 						segment.unixEpochTimestamp = segment.timestamp + offset;
 						if (offsetTimestampsByDateTime) {
 							segment.timestamp = segment.unixEpochTimestamp;
+							if (!segment.firstSegment) {
+								segment.audioWindow!.start += offset;
+								segment.audioWindow!.end += offset;
+							}
 						}
 					}
 				}
