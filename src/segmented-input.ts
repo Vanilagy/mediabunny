@@ -558,7 +558,8 @@ class SegmentedInputInputTrackBacking implements InputTrackBacking {
 				}
 			}
 
-			const offsetTimestamp = toSegmentTimestamp(timestamp, mediaOffset, await track.getTimeResolution());
+			const timeResolution = await track.getTimeResolution();
+			const offsetTimestamp = toSegmentTimestamp(timestamp, mediaOffset, timeResolution);
 			const packet = keyframesOnly
 				? await track._backing.getKeyPacket(offsetTimestamp, options)
 				: await track._backing.getPacket(offsetTimestamp, options);
@@ -578,7 +579,8 @@ class SegmentedInputInputTrackBacking implements InputTrackBacking {
 				: packet;
 			assert(lastPacket);
 
-			if (offsetTimestamp >= lastPacket.timestamp + lastPacket.duration) {
+			const packetEnd = roundToDivisor(lastPacket.timestamp + lastPacket.duration, timeResolution);
+			if (offsetTimestamp >= packetEnd) {
 				const nextSegment = await this.segmentedInput.getNextSegment(currentSegment, {
 					skipLiveWait: options.skipLiveWait,
 				});
