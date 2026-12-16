@@ -750,3 +750,29 @@ class TestVideoSampleResource extends VideoSampleResource {
 
 	close() {}
 }
+
+test('Transform canvases are released on eviction and idle without invalidating samples', async () => {
+	const canvas = new OffscreenCanvas(16, 16);
+	canvas.getContext('2d');
+	using sample = new VideoSample(canvas, { timestamp: 0 });
+	const contexts = vi.spyOn(OffscreenCanvas.prototype, 'getContext');
+	vi.useFakeTimers();
+	try {
+		using opaque = await sample.transform({ width: 17, alpha: 'discard' });
+		const first = contexts.mock.contexts[0] as OffscreenCanvas;
+		using transparent = await sample.transform({ width: 17, alpha: 'keep' });
+		for (const width of [18, 19, 20]) {
+			(await sample.transform({ width })).close();
+		}
+
+		expect(first.width).toBe(0);
+		const last = contexts.mock.contexts.at(-1) as OffscreenCanvas;
+		expect(last.width).toBe(20);
+		vi.advanceTimersByTime(10_000);
+		expect(last.width).toBe(0);
+		expect(drawToPixels(opaque, 17, 17)[3]).toBe(255);
+		expect(drawToPixels(transparent, 17, 17)[3]).toBe(0);
+	} finally {
+		vi.useRealTimers();
+	}
+});
