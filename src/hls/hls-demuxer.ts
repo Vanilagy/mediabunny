@@ -645,7 +645,8 @@ export class HlsDemuxer extends Demuxer {
 			// Align the presentation start with the segment so seeking to it skips the priming audio.
 			if (firstTimestamp < 0 && (await input.getFormat())._isIsobmff) {
 				const tracks = await input.getTracks();
-				if (tracks.length === 1 && await tracks[0]!.getCodec() === 'aac') {
+				const codecs = await Promise.all(tracks.map(track => track.getCodec()));
+				if (codecs.every(codec => codec === 'aac')) {
 					return segment.timestamp - rawTimestampOffset;
 				}
 			}
