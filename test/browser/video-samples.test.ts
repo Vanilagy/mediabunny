@@ -1,3 +1,5 @@
+/// <reference types="@webgpu/types" />
+
 import { expect, test, vi } from 'vitest';
 import { VideoSample, VideoSampleColorSpace, VideoSampleInit, VideoSampleResource } from '../../src/sample.js';
 import { VideoSampleSource } from '../../src/media-source.js';
@@ -514,6 +516,44 @@ test('drawWithFit with out-of-bounds crop', () => {
 	expect(pixelAt(pixels, 4, 1, 0)).toEqual([2, 0]);
 	expect(pixelAt(pixels, 4, 2, 0)).toEqual([3, 0]);
 	expect(pixelAt(pixels, 4, 3, 0)).toEqual([3, 0]);
+});
+
+test('Concurrent WebGPU downscales preserve orientation, letterboxing and alpha', async ({ skip }) => {
+	if (!await navigator.gpu?.requestAdapter()) {
+		skip();
+		return;
+	}
+
+	const canvas = new OffscreenCanvas(256, 256);
+	const context = canvas.getContext('2d')!;
+	context.fillStyle = 'red';
+	context.fillRect(0, 0, 128, 256);
+	context.fillStyle = 'blue';
+	context.fillRect(128, 0, 128, 256);
+	using sample = new VideoSample(canvas, { timestamp: 0 });
+	const imports = vi.spyOn(GPUDevice.prototype, 'importExternalTexture');
+
+	const check = async (rotation: Rotation, flip: boolean) => {
+		const alpha = flip ? 'discard' : 'keep';
+		const width = flip ? 96 : 80;
+		using result = await sample.transform({ width, height: 64, fit: 'contain', rotate: rotation, flip, alpha });
+		const pixels = drawToPixels(result, width, 64);
+		expect(pixels[3]).toBe(flip ? 255 : 0);
+
+		const reference = new OffscreenCanvas(width, 64).getContext('2d')!;
+		sample.drawWithFit(reference, { fit: 'contain', rotation, flip });
+		for (const [x, y] of [[24, 16], [64, 48]] as const) {
+			const offset = (y * width + x) * 4;
+			expect(pixels.slice(offset, offset + 4)).toEqual(reference.getImageData(x, y, 1, 1).data);
+		}
+	};
+
+	const rotations: Rotation[] = [0, 90, 180, 270];
+	await Promise.all(rotations.flatMap(rotation => [check(rotation, false), check(rotation, true)]));
+
+	// The 2D fallback produces the same pixels. Check that the input actually reached the GPU.
+	const source = sample.toCanvasImageSource();
+	expect(imports.mock.calls.filter(([input]) => input.source === source)).toHaveLength(8);
 });
 
 test('transform after a failed transform', async () => {
