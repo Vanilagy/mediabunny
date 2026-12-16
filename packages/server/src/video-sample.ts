@@ -249,6 +249,30 @@ export const copyVideoSampleToAvFrame = async (sample: VideoSample, frame: NodeA
 	return lastBuffer;
 };
 
+const MAX_CHROMA_SUBSAMPLING = 4;
+const UNSUBSAMPLED_PIXEL_FORMATS = [
+	'yuv444p',
+	'yuva444p',
+	'yuv444p10le',
+	'yuva444p10le',
+	'yuv444p12le',
+	'yuva444p12le',
+	'yuv444p16le',
+	'yuva444p16le',
+	'gbrp',
+	'gbrap',
+	'gbrp10le',
+	'gbrap10le',
+	'gbrp12le',
+	'gbrap12le',
+	'gbrp16le',
+	'gbrap16le',
+	'rgba',
+	'bgra',
+	'rgb0',
+	'bgr0',
+].join('|');
+
 export const transformVideoSample = async (
 	sample: VideoSample,
 	description: VideoSampleTransformationDescription,
@@ -268,41 +292,6 @@ export const transformVideoSample = async (
 		srcFrameOwned = true;
 	}
 
-	// Build the filter chain. Order: square-pixel normalize -> rotate -> flip -> crop -> resize-with-fit.
-	const chain: string[] = [];
-
-	if (sample.squarePixelWidth !== sample.codedWidth || sample.squarePixelHeight !== sample.codedHeight) {
-		chain.push(`scale=${sample.squarePixelWidth}:${sample.squarePixelHeight}`);
-		chain.push('setsar=1');
-	}
-
-	if (description.rotation === 90) {
-		chain.push('transpose=1');
-	} else if (description.rotation === 180) {
-		chain.push('transpose=1,transpose=1');
-	} else if (description.rotation === 270) {
-		chain.push('transpose=2');
-	}
-
-	if (description.flip) {
-		chain.push('hflip');
-	}
-
-	chain.push(`crop=${Math.round(description.crop.width)}:${Math.round(description.crop.height)}`
-		+ `:${Math.round(description.crop.left)}:${Math.round(description.crop.top)}`);
-
-	if (description.fit === 'fill') {
-		chain.push(`scale=${description.width}:${description.height}`);
-	} else if (description.fit === 'contain') {
-		chain.push(`scale=${description.width}:${description.height}:force_original_aspect_ratio=decrease`);
-		chain.push(`pad=${description.width}:${description.height}:(ow-iw)/2:(oh-ih)/2:color=black@0`);
-	} else if (description.fit === 'cover') {
-		chain.push(`scale=${description.width}:${description.height}:force_original_aspect_ratio=increase`);
-		chain.push(`crop=${description.width}:${description.height}`);
-	}
-
-	chain.push('setsar=1');
-
 	const graph = new NodeAv.FilterGraph();
 	graph.alloc();
 
@@ -311,11 +300,65 @@ export const transformVideoSample = async (
 			await copyVideoSampleToAvFrame(sample, srcFrame, null);
 		}
 
+		const formatName = NodeAv.avGetPixFmtName(srcFrame.format as NodeAv.AVPixelFormat);
+		assert(formatName);
+
+		// Build the filter chain. Order: square-pixel normalize -> rotate -> flip -> crop -> resize-with-fit.
+		const chain: string[] = [];
+
+		if (sample.squarePixelWidth !== sample.codedWidth || sample.squarePixelHeight !== sample.codedHeight) {
+			chain.push(`scale=${sample.squarePixelWidth}:${sample.squarePixelHeight}`);
+			chain.push('setsar=1');
+		}
+
+		if (description.rotation === 90) {
+			chain.push('transpose=1');
+		} else if (description.rotation === 180) {
+			chain.push('transpose=1,transpose=1');
+		} else if (description.rotation === 270) {
+			chain.push('transpose=2');
+		}
+
+		if (description.flip) {
+			chain.push('hflip');
+		}
+
+		const cropWidth = Math.round(description.crop.width);
+		const cropHeight = Math.round(description.crop.height);
+
+		// Without exact=1, crop rounds its rectangle to whole chroma samples
+		chain.push(`crop=${cropWidth}:${cropHeight}`
+			+ `:${Math.round(description.crop.left)}:${Math.round(description.crop.top)}:exact=1`);
+
+		const { width, height } = description;
+		if (description.fit === 'fill') {
+			chain.push(`scale=${width}:${height}`);
+		} else if (description.fit === 'contain') {
+			const scaleFactor = Math.min(width / cropWidth, height / cropHeight);
+			const contentWidth = Math.max(1, Math.round(scaleFactor * cropWidth));
+			const contentHeight = Math.max(1, Math.round(scaleFactor * cropHeight));
+			const x = Math.floor((width - contentWidth) / 2);
+			const y = Math.floor((height - contentHeight) / 2);
+			const pad = `pad=${width}:${height}:${x}:${y}:color=black@0`;
+
+			chain.push(`scale=${contentWidth}:${contentHeight}`);
+			const geometry = [width, height, contentWidth, contentHeight, x, y];
+			if (geometry.every(value => value % MAX_CHROMA_SUBSAMPLING === 0)) {
+				chain.push(pad);
+			} else {
+				// pad rounds its sizes and offsets down to whole chroma samples, so pad without chroma subsampling
+				chain.push(`format=${UNSUBSAMPLED_PIXEL_FORMATS}`, pad, `format=${formatName}`);
+			}
+		} else if (description.fit === 'cover') {
+			chain.push(`scale=${width}:${height}:force_original_aspect_ratio=increase`);
+			// Offsets on whole chroma samples keep the chroma aligned with the luma
+			chain.push(`crop=${width}:${height}:'trunc((iw-ow)/2/hsub)*hsub':'trunc((ih-oh)/2/vsub)*vsub':exact=1`);
+		}
+
+		chain.push('setsar=1');
+
 		if (description.alpha === 'discard') {
 			// Premultiplying the color by the alpha paints the frame onto black, after which the alpha plane can go
-			const formatName = NodeAv.avGetPixFmtName(srcFrame.format as NodeAv.AVPixelFormat);
-			assert(formatName);
-
 			const opaqueFormatName = formatName
 				.replace(/^yuva/, 'yuv')
 				.replace(/^gbrap/, 'gbrp')

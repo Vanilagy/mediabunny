@@ -2144,6 +2144,61 @@ describe('Video', async () => {
 			expectColor(getColorAt(rgba, 400, 350, 150), [255, 0, 0]); // bottom-right (red)
 		});
 
+		test('I420 crop at an odd offset', async () => {
+			using sample = makeI420Sample();
+			using result = await sample.transform({ crop: { left: 1, top: 1, width: 8, height: 8 } });
+
+			expect(result.codedWidth).toBe(8);
+			expect(result.codedHeight).toBe(8);
+
+			const pixels = new Uint8Array(result.allocationSize());
+			await result.copyTo(pixels);
+			expect(pixels[0]).toBe(getI420Luma(1, 1));
+		});
+
+		test('I420 resize to odd dimensions with cover', async () => {
+			using sample = makeI420Sample();
+			using result = await sample.transform({ width: 41, height: 23, fit: 'cover' });
+
+			expect(result.codedWidth).toBe(41);
+			expect(result.codedHeight).toBe(23);
+		});
+
+		test('I420 resize to odd dimensions with contain', async () => {
+			using sample = makeI420Sample();
+			using result = await sample.transform({ width: 41, height: 29, fit: 'contain' });
+
+			expect(result.codedWidth).toBe(41);
+			expect(result.codedHeight).toBe(29);
+
+			// The 41x23 image sits at y = 3
+			const rgba = await readRgba(result);
+			expectColor(getColorAt(rgba, 41, 20, 2), [0, 0, 0]);
+			expect(getColorAt(rgba, 41, 20, 3)[0]).toBeGreaterThan(50);
+			expect(getColorAt(rgba, 41, 40, 14)[0]).toBeGreaterThan(50);
+			expect(getColorAt(rgba, 41, 20, 25)[0]).toBeGreaterThan(50);
+			expectColor(getColorAt(rgba, 41, 20, 26), [0, 0, 0]);
+		});
+
+		// 64x36 I420 image with a luma gradient and neutral chroma
+		const makeI420Sample = () => {
+			const data = new Uint8Array(64 * 36 * 3 / 2).fill(128);
+			for (let y = 0; y < 36; y++) {
+				for (let x = 0; x < 64; x++) {
+					data[y * 64 + x] = getI420Luma(x, y);
+				}
+			}
+
+			return new VideoSample(data, {
+				format: 'I420',
+				codedWidth: 64,
+				codedHeight: 36,
+				timestamp: 0,
+			});
+		};
+
+		const getI420Luma = (x: number, y: number) => 16 + 2 * x + 3 * y;
+
 		test('VideoSample transformation via Conversion API', async () => {
 			using input = new Input({
 				source: new FilePathSource('./test/public/video.mp4'),
