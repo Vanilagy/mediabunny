@@ -8,6 +8,8 @@
 
 import { SECOND_TO_MICROSECOND_FACTOR } from './misc';
 
+export type AudioPresentationWindow = { start: number; end: number };
+
 export const PLACEHOLDER_DATA = /* #__PURE__ */ new Uint8Array(0);
 
 /**
@@ -45,6 +47,9 @@ export type EncodedPacketSideData = {
  * @public
  */
 export class EncodedPacket {
+	/** @internal Timing bounds shared by segments between explicit discontinuities. */
+	declare _audioWindow?: AudioPresentationWindow;
+
 	/**
 	 * The actual byte length of the data in this packet. This field is useful for metadata-only packets where the
 	 * `data` field contains no bytes.

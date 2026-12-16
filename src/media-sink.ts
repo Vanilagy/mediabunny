@@ -464,7 +464,7 @@ abstract class DecoderWrapper<
 	) {}
 
 	abstract getDecodeQueueSize(): number;
-	abstract decode(packet: EncodedPacket): void;
+	abstract decode(packet: EncodedPacket): void | Promise<void>;
 	abstract flush(): Promise<void>;
 	abstract close(): void;
 }
@@ -620,7 +620,10 @@ export abstract class BaseMediaSampleSink<
 					continue;
 				}
 
-				decoder.decode(currentPacket);
+				const pending = decoder.decode(currentPacket);
+				if (pending) {
+					await pending;
+				}
 
 				const packetResult = await packets.next();
 				if (packetResult.done) {
@@ -840,7 +843,10 @@ export abstract class BaseMediaSampleSink<
 						throw new Error('Internal error: couldn\'t get next packet when one was expected.');
 					}
 
-					decoder.decode(nextPacket);
+					const pending = decoder.decode(nextPacket);
+					if (pending) {
+						await pending;
+					}
 					currentPacket = nextPacket;
 				}
 
@@ -2438,6 +2444,7 @@ export class CanvasSink {
 }
 
 class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
+	audioWindow: EncodedPacket['_audioWindow'];
 	decoder: AudioDecoder | null = null;
 
 	customDecoder: CustomAudioDecoder | null = null;
@@ -2458,7 +2465,7 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 	constructor(
 		onSample: (sample: AudioSample) => unknown,
 		onError: (error: unknown) => unknown,
-		codec: AudioCodec,
+		private codec: AudioCodec,
 		decoderConfig: AudioDecoderConfig,
 	) {
 		super(onSample, onError);
@@ -2501,6 +2508,22 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 			// Round the timestamp to the sample rate
 			const sampleRate = decoderConfig.sampleRate;
 			sample.setTimestamp(Math.round(preciseTimestamp * sampleRate) / sampleRate);
+
+			// Decode AAC preroll, but don't present it or the preceding encoder's padding across a splice.
+			if (this.audioWindow) {
+				const { start, end } = this.audioWindow;
+				const from = Math.max(0, Math.round((start - sample.timestamp) * sample.sampleRate));
+				const to = Math.min(sample.numberOfFrames, Math.round((end - sample.timestamp) * sample.sampleRate));
+				if (from >= to) {
+					sample.close();
+					return;
+				}
+				if (from > 0 || to < sample.numberOfFrames) {
+					const trimmed = sample.trim(from, to);
+					sample.close();
+					sample = trimmed;
+				}
+			}
 
 			onSample(sample);
 		};
@@ -2561,7 +2584,15 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		}
 	}
 
-	decode(packet: EncodedPacket) {
+	decode(packet: EncodedPacket): void | Promise<void> {
+		if (this.codec === 'aac' && packet._audioWindow) {
+			if (this.audioWindow && this.audioWindow !== packet._audioWindow) {
+				// Drain the old window before switching the output callback to the new one.
+				return this.flush().then(() => this.decode(packet));
+			}
+			this.audioWindow = packet._audioWindow;
+		}
+
 		if (this.customDecoder) {
 			this.customDecoderQueueSize++;
 			void this.customDecoderCallSerializer
@@ -2600,6 +2631,7 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 
 		this.currentTimestamp = null;
 		this.expectedFirstTimestamp = null;
+		this.audioWindow = undefined;
 		this.packetsSinceFlush = 0;
 		this.inputTimestampShift = 0;
 		this.timestampOffset = 0;
