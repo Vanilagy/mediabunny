@@ -1736,6 +1736,54 @@ const createHlsInput = (playlists: Record<string, string>, rootPath = 'master.m3
 	formats: HLS_FORMATS,
 });
 
+test.concurrent('Audio-only fMP4 retains AAC priming before the start of the playlist', async () => {
+	const target = new BufferTarget();
+	let offset = 0;
+	const output = new Output({
+		target,
+		format: new Mp4OutputFormat({
+			fastStart: 'fragmented',
+			onMoof: (_, position) => { offset = position; },
+		}),
+	});
+	const audio = new EncodedAudioPacketSource('aac');
+	output.addAudioTrack(audio);
+	await output.start();
+
+	const duration = 1024 / 48000;
+	for (let i = -1; i <= 1; i++) {
+		await audio.add(new EncodedPacket(Uint8Array.of(i + 1), 'key', i * duration, duration), {
+			decoderConfig: {
+				codec: 'mp4a.40.2',
+				sampleRate: 48000,
+				numberOfChannels: 2,
+				description: Uint8Array.of(0x11, 0x90),
+			},
+		});
+	}
+	await output.finalize();
+
+	const bytes = new Uint8Array(target.buffer!);
+	const playlist = `#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="audio.m4a",BYTERANGE="${offset}@0"
+#EXTINF:${2 * duration},
+#EXT-X-BYTERANGE:${bytes.length - offset}@${offset}
+audio.m4a
+#EXT-X-ENDLIST
+`;
+	using input = createInputFromFiles(new Map([
+		['audio.m4a', bytes],
+		['audio.m3u8', new TextEncoder().encode(playlist)],
+	]), 'audio.m3u8');
+	const track = await input.getPrimaryAudioTrack();
+	assert(track);
+	const sink = new EncodedPacketSink(track);
+	expect((await sink.getPacket(0))?.data).toEqual(Uint8Array.of(1));
+	expect(await collectTimestamps(sink)).toEqual([-duration, 0, duration]);
+});
+
 test.concurrent('Sparse muxed fMP4 segments with large timestamps', async () => {
 	const files = await writeHls({
 		segmentFormat: new Mp4OutputFormat({ fastStart: 'fragmented' }),
