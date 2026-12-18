@@ -8,6 +8,7 @@ import {
 	BufferSource,
 	BufferTarget,
 	CustomSource,
+	EncodedAudioPacketSource,
 	EncodedPacket,
 	EncodedPacketSink,
 	EncodedVideoPacketSource,
@@ -872,4 +873,72 @@ test('QuickTime AVC sample entry types', async () => {
 		expect(await track.getCodec()).toBe('avc');
 		expect((await track.getDecoderConfig())?.codec).toBe(codecString);
 	}
+});
+
+test('Fragmented MP4 with a stale mfra falls back to scanning the fragments', async () => {
+	const target = new BufferTarget();
+	const output = new Output({
+		format: new Mp4OutputFormat({ fastStart: 'fragmented', minimumFragmentDuration: 1 }),
+		target,
+	});
+	const video = new EncodedVideoPacketSource('vp9');
+	const audio = new EncodedAudioPacketSource('aac');
+	output.addVideoTrack(video, { frameRate: 10 });
+	output.addAudioTrack(audio);
+	await output.start();
+
+	for (let i = 0; i < 120; i++) {
+		await video.add(
+			new EncodedPacket(new Uint8Array(512), i % 10 === 0 ? 'key' : 'delta', i / 10, 0.1),
+			i === 0 ? { decoderConfig: { codec: 'vp09.00.10.08', codedWidth: 64, codedHeight: 64 } } : undefined,
+		);
+		await audio.add(
+			new EncodedPacket(new Uint8Array(64), 'key', i / 10, 0.1),
+			i === 0
+				? {
+						decoderConfig: {
+							codec: 'mp4a.40.2', numberOfChannels: 1, sampleRate: 48000,
+							description: new Uint8Array([0x11, 0x88]),
+						},
+					}
+				: undefined,
+		);
+	}
+	video.close();
+	audio.close();
+	await output.finalize();
+
+	const original = new Uint8Array(target.buffer!);
+	const view = new DataView(original.buffer);
+	let moovEnd = 0;
+	for (let pos = 0; pos < original.length; pos += view.getUint32(pos)) {
+		if (String.fromCharCode(...original.subarray(pos + 4, pos + 8)) === 'moov') {
+			moovEnd = pos + view.getUint32(pos);
+		}
+	}
+
+	// Grow the space between moov and the first moof without touching mfra: every tfra offset is now stale.
+	const free = new Uint8Array(4096);
+	new DataView(free.buffer).setUint32(0, free.length);
+	free.set([0x66, 0x72, 0x65, 0x65], 4);
+	const shifted = new Uint8Array(original.length + free.length);
+	shifted.set(original.subarray(0, moovEnd), 0);
+	shifted.set(free, moovEnd);
+	shifted.set(original.subarray(moovEnd), moovEnd + free.length);
+
+	const read = async (bytes: Uint8Array) => {
+		const input = new Input({ source: new BufferSource(bytes), formats: ALL_FORMATS });
+		const track = await input.getPrimaryVideoTrack();
+		assert(track);
+		const sink = new EncodedPacketSink(track);
+		return { duration: await input.computeDuration(), packet: await sink.getPacket(9.55) };
+	};
+
+	const before = await read(original);
+	expect(before.duration).toBe(12);
+	expect(before.packet?.timestamp).toBe(9.5);
+
+	const after = await read(shifted);
+	expect(after.duration).toBe(12);
+	expect(after.packet?.timestamp).toBe(9.5);
 });

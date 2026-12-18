@@ -528,6 +528,13 @@ export class IsobmffDemuxer extends Demuxer {
 
 							if (mfraSlice) {
 								this.readContiguousBoxes(mfraSlice);
+								if (!(await this.fragmentLookupTablesPointAtMoofs())) {
+									// The mfra box is stale; every moof offset in it is wrong (for example after a moov
+									// rewrite moved the fragments). Ignore it so lookups scan the fragments instead.
+									for (const track of this.tracks) {
+										track.fragmentLookupTable.length = 0;
+									}
+								}
 							}
 						}
 					}
@@ -548,6 +555,24 @@ export class IsobmffDemuxer extends Demuxer {
 				table.length = writeIndex;
 			}
 		})();
+	}
+
+	private async fragmentLookupTablesPointAtMoofs() {
+		for (const track of this.tracks) {
+			const table = track.fragmentLookupTable;
+			if (table.length === 0) {
+				continue;
+			}
+			for (const entry of [table[0]!, table[table.length - 1]!]) {
+				let slice = this.reader.requestSliceRange(entry.moofOffset, MIN_BOX_HEADER_SIZE, MAX_BOX_HEADER_SIZE);
+				if (isThenable(slice)) slice = await slice;
+				const boxInfo = slice ? readBoxHeader(slice) : null;
+				if (!boxInfo || boxInfo.name !== 'moof') {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	private async copyMetadataFromInitInput(initInput: Input) {
