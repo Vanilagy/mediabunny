@@ -59,6 +59,17 @@ test('AV1 level for 8K at a Main tier bitrate', () => {
 	expect(buildVideoCodecString('av1', 7680, 4320, 30e6, false)).toBe('av01.0.16M.08');
 });
 
+test('HEVC level prefers Main Tier and respects framerate', () => {
+	// 4K at 25.91 Mbps exceeds Level 5.0 Main Tier (25 Mbps): prefer Level 5.1 Main Tier (L153) over H150
+	expect(buildVideoCodecString('hevc', 3840, 2160, 25_910_000, false)).toBe('hvc1.1.6.L153.B0');
+	expect(buildVideoCodecString('hevc', 3840, 2160, 25_910_000, false, 30)).toBe('hvc1.1.6.L153.B0');
+	// 4K at 10 Mbps fits Level 5.0 at 30 fps, but 60 fps exceeds Level 5.0's luma sample rate and requires Level 5.1
+	expect(buildVideoCodecString('hevc', 3840, 2160, 10_000_000, false, 30)).toBe('hvc1.1.6.L150.B0');
+	expect(buildVideoCodecString('hevc', 3840, 2160, 10_000_000, false, 60)).toBe('hvc1.1.6.L153.B0');
+	// Bitrates above all Main Tier caps (240 Mbps) still fall back to High Tier
+	expect(buildVideoCodecString('hevc', 3840, 2160, 300_000_000, false, 30)).toBe('hvc1.1.6.H183.B0');
+});
+
 test('Interlaced AVC SPS dimensions', () => {
 	// 1080i from x264: frame_mbs_only_flag is 0, so the height is coded in map units of two macroblock rows
 	const sps = new Uint8Array([
