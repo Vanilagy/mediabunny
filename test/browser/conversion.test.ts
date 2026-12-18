@@ -19,11 +19,14 @@ import { BufferTarget, PathedTarget, StreamTarget } from '../../src/target.js';
 import { Conversion, ConversionCanceledError, ConversionOptions } from '../../src/conversion.js';
 import { assert, bytesToBase64, promiseWithResolvers, uint8ArraysAreEqual } from '../../src/misc.js';
 import { InputVideoTrack } from '../../src/input-track.js';
-import { CanvasSource, EncodedAudioPacketSource, EncodedVideoPacketSource } from '../../src/media-source.js';
+import {
+	AudioSampleSource, CanvasSource, EncodedAudioPacketSource, EncodedVideoPacketSource,
+} from '../../src/media-source.js';
 import { MetadataTags } from '../../src/metadata.js';
 import { Quality } from '../../src/encode.js';
 import { EncodedPacket } from '../../src/packet.js';
-import { EncodedPacketSink } from '../../src/media-sink.js';
+import { AudioSampleSink, VideoSampleSink, EncodedPacketSink } from '../../src/media-sink.js';
+import { AudioSample } from '../../src/sample.js';
 import { PCM_AUDIO_CODECS } from '../../src/codec.js';
 
 test('Rotation is baked in when rerendering', async () => {
@@ -1955,3 +1958,58 @@ const convertFlac = async (source: Source, tags: MetadataTags | undefined) => {
 
 	return output.target.buffer!;
 };
+
+// Both duration orders can stop native iPhone HLS at the shorter track.
+test.each([
+	{ shortVideo: true }, { shortVideo: false }, { shortVideo: true, start: 0.25, end: 2.75 },
+])('Pad mismatched audio and video edges: %j', async ({ shortVideo, start, end }) => {
+	const fixture = new Output({ format: new MkvOutputFormat(), target: new BufferTarget() });
+	const canvas = new OffscreenCanvas(32, 32);
+	const ctx = canvas.getContext('2d')!;
+	const video = new CanvasSource(canvas, { codec: 'vp8', bitrate: 100000 });
+	const audio = new AudioSampleSource({ codec: 'pcm-s16' });
+	fixture.addVideoTrack(video);
+	fixture.addAudioTrack(audio);
+	await fixture.start();
+	const videoStart = shortVideo ? 1 : 0;
+	const frameDuration = shortVideo ? 0.5 : 1.5;
+	for (const [i, color] of ['red', 'blue'].entries()) {
+		ctx.fillStyle = color;
+		ctx.fillRect(0, 0, 32, 32);
+		await video.add(videoStart + i * frameDuration, frameDuration);
+	}
+	video.close();
+	using tone = new AudioSample({
+		data: new Float32Array(8000 * (shortVideo ? 3 : 1)).fill(0.5),
+		format: 'f32-planar', numberOfChannels: 1, sampleRate: 8000, timestamp: shortVideo ? 0 : 1,
+	});
+	await audio.add(tone);
+	audio.close();
+	await fixture.finalize();
+
+	using input = new Input({ source: new BufferSource(fixture.target.buffer!), formats: ALL_FORMATS });
+	const output = new Output({ format: new MkvOutputFormat(), target: new BufferTarget() });
+	const conversion = await Conversion.init({
+		input, output, trim: { pad: true, start, end }, audio: { codec: 'pcm-s16' },
+	});
+	await conversion.execute();
+	using result = new Input({ source: new BufferSource(output.target.buffer!), formats: ALL_FORMATS });
+	const duration = (end ?? 3) - (start ?? 0);
+	const picture = (await result.getPrimaryVideoTrack())!;
+	const sound = (await result.getPrimaryAudioTrack())!;
+	for (const track of [picture, sound]) {
+		expect(await track.getFirstTimestamp()).toBeCloseTo(0, 3);
+		expect(await track.computeDuration()).toBeCloseTo(duration, 2);
+	}
+	for (const [i, time] of [0.1, duration - 0.1].entries()) {
+		using frame = await new VideoSampleSink(picture).getSample(time);
+		frame!.draw(ctx, 0, 0);
+		const pixel = ctx.getImageData(16, 16, 1, 1).data;
+		expect(pixel[i * 2]).toBeGreaterThan(200);
+		using sample = await new AudioSampleSink(sound).getSample(time);
+		const value = new Float32Array(1);
+		sample!.copyTo(value, { planeIndex: 0, format: 'f32-planar', frameCount: 1,
+			frameOffset: Math.floor((time - sample!.timestamp) * sample!.sampleRate) });
+		expect(value[0]).toBeCloseTo(shortVideo ? 0.5 : 0, 2);
+	}
+});

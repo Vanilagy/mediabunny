@@ -134,6 +134,12 @@ export type ConversionOptions = {
 		 * Defaults to the duration of the input when omitted.
 		 */
 		end?: number;
+		/**
+		 * Extend each converted track over the trim range, filling its edges with silence or its nearest video
+		 * frame. Defaults to false. Forces transcoding. Without an explicit end, uses the latest utilized track
+		 * end; live inputs require a finite end. Applied before custom sample processing.
+		 */
+		pad?: boolean;
 	};
 
 	/**
@@ -920,6 +926,9 @@ export class Conversion {
 		if (options.trim !== undefined && (!options.trim || typeof options.trim !== 'object')) {
 			throw new TypeError('options.trim, when provided, must be an object.');
 		}
+		if (options.trim?.pad !== undefined && typeof options.trim.pad !== 'boolean') {
+			throw new TypeError('options.trim.pad, when provided, must be a boolean.');
+		}
 		if (options.trim?.start !== undefined && (!Number.isFinite(options.trim.start))) {
 			throw new TypeError('options.trim.start, when provided, must be a finite number.');
 		}
@@ -1088,6 +1097,14 @@ export class Conversion {
 		this._endTimestamp = Math.max(this._options.trim?.end ?? Infinity, this._startTimestamp);
 		this._timestampOffset = -this._startTimestamp; // Initial value, may get refined later by track processing
 
+		// Reserved headers need a conservative packet bound before track admission is finished.
+		if (
+			this._options.trim?.pad && this._endTimestamp === Infinity
+			&& this.output.format.requiresMaximumPacketCount
+		) {
+			this._endTimestamp = await this._getPaddingEnd(filteredTracks);
+		}
+
 		// Run these sequentially so that output tracks have a deterministic order
 		for (let i = 0; i < filteredTracks.length; i++) {
 			const track = filteredTracks[i]!;
@@ -1127,6 +1144,10 @@ export class Conversion {
 					assert(false);
 				}
 			}
+		}
+
+		if (this._options.trim?.pad && !Number.isFinite(this._options.trim.end)) {
+			this._endTimestamp = await this._getPaddingEnd(this.utilizedTracks);
 		}
 
 		// When no track groups are set by the user, then the output track pairability should be *identical* to the
@@ -1594,7 +1615,8 @@ export class Conversion {
 		let videoCodecs = this.output.format.getSupportedVideoCodecs();
 		const alpha = trackOptions.alpha ?? 'discard';
 
-		let needsTranscode = !this._copyMode
+		let needsTranscode = this._options.trim?.pad === true
+			|| !this._copyMode
 			|| !!trackOptions.forceTranscode
 			|| !!trackOptions.frameRate
 			|| trackOptions.keyFrameInterval !== undefined
@@ -1967,7 +1989,10 @@ export class Conversion {
 			this._registerTrackPump(async (pump) => {
 				const sink = new VideoSampleSink(track, { hardwareAcceleration: trackOptions.hardwareAcceleration });
 
-				for await (using sample of sink.samples(this._startTimestamp, this._endTimestamp)) {
+				const samples = this._options.trim?.pad
+					? this._paddedVideoSamples(track, sink)
+					: sink.samples(this._startTimestamp, this._endTimestamp);
+				for await (using sample of samples) {
 					if (this._state === 'canceled') {
 						break;
 					}
@@ -2094,7 +2119,8 @@ export class Conversion {
 
 		let audioCodecs = this.output.format.getSupportedAudioCodecs();
 
-		let needsTranscode = !this._copyMode
+		let needsTranscode = this._options.trim?.pad === true
+			|| !this._copyMode
 			|| !!trackOptions.forceTranscode
 			|| !!trackOptions.quality
 			// eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -2383,7 +2409,31 @@ export class Conversion {
 			audioSource = source;
 
 			this._registerTrackPump(async (pump) => {
-				let paddingLengthInSamples: number | null = null;
+				let first = true;
+				let audioEnd = 0;
+				let paddingRate = originalSampleRate;
+				let paddingChannels = originalNumberOfChannels;
+				let paddingFormat: AudioSample['format'] = 'f32-planar';
+				const addSilence = async (from: number, to: number) => {
+					const end = Math.round(to * paddingRate);
+					const start = Math.round(from * paddingRate);
+					if (end <= start) return;
+					const bytesPerFrame = getBytesPerSample(paddingFormat) * paddingChannels;
+					const chunkSize = Math.min(16384, end - start);
+					const data = new Uint8Array(bytesPerFrame * chunkSize);
+					if (paddingFormat === 'u8' || paddingFormat === 'u8-planar') data.fill(128);
+					for (let pos = start; pos < end && this._state !== 'canceled'; pos += chunkSize) {
+						using silence = new AudioSample({
+							data: data.subarray(0, Math.min(chunkSize, end - pos) * bytesPerFrame),
+							_doNotCopy: true,
+							format: paddingFormat, numberOfChannels: paddingChannels, sampleRate: paddingRate,
+							timestamp: pos / paddingRate,
+						});
+						await this._registerAudioSample(
+							pump, silence, source, outputTrackId, () => lastSampleTimestamp,
+						);
+					}
+				};
 
 				const sink = new AudioSampleSink(track);
 				for await (using sample of sink.samples(this._startTimestamp, this._endTimestamp)) {
@@ -2428,47 +2478,22 @@ export class Conversion {
 					// Offset the timestamp as needed
 					finalSample.setTimestamp(finalSample.timestamp + this._timestampOffset);
 
-					if (paddingLengthInSamples === null) {
-						paddingLengthInSamples = this.output.format.supportsTimestampedMediaData
-							? 0
-							: Math.round(finalSample.timestamp * finalSample.sampleRate);
+					paddingRate = finalSample.sampleRate;
+					paddingChannels = finalSample.numberOfChannels;
+					paddingFormat = finalSample.format;
+					if (first && (this._options.trim?.pad || !this.output.format.supportsTimestampedMediaData)) {
+						await addSilence(0, finalSample.timestamp);
 					}
-
-					if (paddingLengthInSamples > 0) {
-						// Add padding samples at the beginning, at most a second each so long paddings don't need huge
-						// allocations. Their parameters come from the decoded sample rather than the track metadata,
-						// since these can differ (think implicitly signaled HE-AAC).
-						const bytesPerFrame = getBytesPerSample(sample.format) * finalSample.numberOfChannels;
-						const silence = new Uint8Array(
-							bytesPerFrame * Math.min(paddingLengthInSamples, finalSample.sampleRate),
-						);
-						if (sample.format === 'u8' || sample.format === 'u8-planar') {
-							silence.fill(2 ** 7); // Fill it with the silent value
-						}
-
-						for (let offset = 0; offset < paddingLengthInSamples; offset += finalSample.sampleRate) {
-							const frameCount = Math.min(paddingLengthInSamples - offset, finalSample.sampleRate);
-							using silentSample = new AudioSample({
-								data: silence.subarray(0, bytesPerFrame * frameCount),
-								_doNotCopy: true,
-								// Use the same format the decoder is spitting out. This avoids feeding changing sample
-								// formats to the audio encoder.
-								format: sample.format,
-								numberOfChannels: finalSample.numberOfChannels,
-								sampleRate: finalSample.sampleRate,
-								timestamp: offset / finalSample.sampleRate,
-							});
-							await this._registerAudioSample(
-								pump, silentSample, source, outputTrackId, () => lastSampleTimestamp,
-							);
-						}
-
-						paddingLengthInSamples = 0;
-					}
+					first = false;
+					audioEnd = Math.max(audioEnd, finalSample.timestamp + finalSample.duration);
 
 					await this._registerAudioSample(
 						pump, finalSample, source, outputTrackId, () => lastSampleTimestamp,
 					);
+				}
+
+				if (this._options.trim?.pad) {
+					await addSilence(audioEnd, this._endTimestamp + this._timestampOffset);
 				}
 
 				source.close(); // No-op if a cancel already force-closed it
@@ -2530,17 +2555,60 @@ export class Conversion {
 			const stats = await track.computePacketStats(PACKET_STATS_PACKET_COUNT);
 			if (stats.averagePacketRate === Infinity) {
 				// All packets sit at a single instant, so the stats went through and counted every last one of them
-				return stats.packetCount;
+				if (!this._options.trim?.pad) return stats.packetCount;
+				packetRate = 1; // Held frames are emitted at least once per second.
+			} else {
+				packetRate = Math.max(this._options.trim?.pad ? 1 : 0, stats.averagePacketRate);
 			}
-
-			packetRate = stats.averagePacketRate;
 		}
 
-		const endTimestamp = Math.min(await this._getTrackDuration(track), this._endTimestamp);
+		const endTimestamp = this._options.trim?.pad
+			? this._endTimestamp
+			: Math.min(await this._getTrackDuration(track), this._endTimestamp);
 		const duration = Math.max(endTimestamp - startTimestamp, 0);
 
 		// Let's give this a generous margin
 		return Math.ceil(1.5 * packetRate * duration) + 64;
+	}
+
+	/** @internal */
+	async _getPaddingEnd(tracks: InputTrack[]) {
+		const ends = await Promise.all(tracks.map(track => this._getTrackDuration(track)));
+		const end = ends.reduce((latest, value) => Math.max(latest, value), this._startTimestamp);
+		if (!Number.isFinite(end)) {
+			throw new TypeError('Padding a live conversion requires a finite trim.end.');
+		}
+		return end;
+	}
+
+	/** @internal */
+	async* _paddedVideoSamples(track: InputVideoTrack, sink: VideoSampleSink): AsyncGenerator<VideoSample> {
+		const start = this._startTimestamp;
+		const end = this._endTimestamp;
+		const heldFrames = function* (frame: VideoSample, from: number, to: number) {
+			// Bound individual holds so long tails can be interleaved with audio and remain seekable.
+			for (let time = from; time < to; time += 1) {
+				const held = frame.clone();
+				held.setTimestamp(time);
+				held.setDuration(Math.min(1, to - time));
+				yield held;
+			}
+		};
+
+		let coveredEnd = start;
+		let seen = false;
+		for await (using sample of sink.samples(start, end)) {
+			if (sample.timestamp + sample.duration <= start) continue;
+			if (!seen) yield* heldFrames(sample, start, Math.min(sample.timestamp, end));
+			seen = true;
+			coveredEnd = Math.max(coveredEnd, sample.timestamp + sample.duration);
+			yield sample;
+		}
+		if (coveredEnd < end && this._state !== 'canceled') {
+			// Also covers a trim that is wholly before or after the track.
+			using edge = await sink.getSample(Math.max(await track.getFirstTimestamp(), end));
+			if (edge) yield* heldFrames(edge, coveredEnd, end);
+		}
 	}
 
 	/** @internal */
@@ -2552,6 +2620,8 @@ export class Conversion {
 					return Infinity; // Upper bound (assuming no universe heat death)
 				}
 
+				// Container-level duration hints may describe a different track.
+				if (this._options.trim?.pad) return track.computeDuration();
 				return (await track.getDurationFromMetadata()) ?? (await track.computeDuration());
 			})();
 			this._trackDurations.set(track, promise);
