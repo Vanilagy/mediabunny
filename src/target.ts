@@ -244,7 +244,10 @@ export class BufferTarget extends Target {
 	}
 
 	/** @internal */
-	async _release() {}
+	async _release() {
+		this._buffer = null;
+		this._bytes = null;
+	}
 
 	/** @internal */
 	_getSlice(start: number, end: number) {
