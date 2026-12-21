@@ -33,6 +33,23 @@ vi.mock(import('../../src/node.js'), async (importOriginal) => {
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const videoFilePath = path.join(__dirname, '..', 'public/video.mp4');
 
+test('The source cache trims a burst of released references on the next miss', async () => {
+	using input = new Input({
+		source: new CustomPathedSource('root', () => new BufferSource(new Uint8Array(1))),
+		formats: ALL_FORMATS,
+	});
+	const refs = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+		input._getSourceCached({ path: String(i), isRoot: false })));
+	const sources = refs.map(ref => ref.source);
+	for (const ref of refs.slice(1)) {
+		ref.free();
+	}
+
+	(await input._getSourceCached({ path: 'next', isRoot: false })).free();
+	expect(sources.map(source => source._disposed)).toEqual([false, true, true, true, true, false, false, false]);
+	refs[0]!.free();
+});
+
 test('Direct source disposal', async () => {
 	const filePath = path.join(__dirname, '../public/video.mp4');
 	const source = new FilePathSource(filePath);
