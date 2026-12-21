@@ -529,6 +529,7 @@ export abstract class BaseMediaSampleSink<
 				sample.close();
 			}
 			sampleQueue.length = 0;
+			track.input._disposeCallbacks.delete(closeSamples);
 		};
 		const terminate = () => {
 			terminated = true;
@@ -655,6 +656,9 @@ export abstract class BaseMediaSampleSink<
 			decoder?.close();
 			if (track.input._disposed) {
 				closeSamples();
+			} else if (sampleQueue.length > 0) {
+				// The decoder is done, but the iterator still owns the unread samples.
+				track.input._disposeCallbacks.add(closeSamples);
 			}
 		});
 
@@ -675,6 +679,9 @@ export abstract class BaseMediaSampleSink<
 						return { value: undefined, done: true };
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift()!;
+						if (decoderIsFlushed && sampleQueue.length === 0) {
+							track.input._disposeCallbacks.delete(closeSamples);
+						}
 						onQueueDequeue();
 						return { value, done: false };
 					} else if (!decoderIsFlushed) {
@@ -760,6 +767,7 @@ export abstract class BaseMediaSampleSink<
 				sample?.close();
 			}
 			sampleQueue.length = 0;
+			track.input._disposeCallbacks.delete(closeSamples);
 		};
 		const terminate = () => {
 			terminated = true;
@@ -953,6 +961,9 @@ export abstract class BaseMediaSampleSink<
 			decoder?.close();
 			if (track.input._disposed) {
 				closeSamples();
+			} else if (sampleQueue.length > 0) {
+				// The decoder is done, but the iterator still owns the unread samples.
+				track.input._disposeCallbacks.add(closeSamples);
 			}
 		});
 
@@ -974,6 +985,9 @@ export abstract class BaseMediaSampleSink<
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift();
 						assert(value !== undefined);
+						if (decoderIsFlushed && sampleQueue.length === 0) {
+							track.input._disposeCallbacks.delete(closeSamples);
+						}
 						onQueueDequeue();
 						return { value, done: false };
 					} else if (!decoderIsFlushed) {

@@ -226,6 +226,28 @@ const testDecoderClosed = async (
 	await vi.waitFor(() => expect(decoder.closed).toBe(true));
 };
 
+test.each(['range', 'timestamps'])('Disposal closes unread samples after the %s decoder finishes', async (mode) => {
+	using input = new Input({
+		source: new FilePathSource(path.join(__dirname, '../public/sample.flac')),
+		formats: ALL_FORMATS,
+	});
+	const track = await input.getPrimaryAudioTrack();
+	assert(track);
+	const sink = new AudioSampleSink(track);
+	const [, second, third] = await getPacketTimestamps(track);
+	const iterator = mode === 'range' ? sink.samples(0, third) : sink.samplesAtTimestamps([0, second!]);
+	const { value: first } = await iterator.next();
+	assert(first);
+
+	const decoder = last(decoders);
+	assert(decoder instanceof FakeAudioDecoder);
+	await vi.waitFor(() => expect(decoder.closed).toBe(true));
+	input.dispose();
+	expect(first._closed).toBe(false);
+	first.close();
+	expect(decoder.samples.every(x => x._closed)).toBe(true);
+});
+
 test('PCM ranges split at packet boundaries', async () => {
 	using input = new Input({
 		source: new FilePathSource(path.join(__dirname, '..', 'public/glitch-hop-is-dead.wav')),
