@@ -165,6 +165,7 @@ type ConversionVideoOptions = {
 	allowTransformationMetadata?: boolean;
 	crop?: { left: number; top: number; width: number; height: number };
 	frameRate?: number;
+	maxFrameRate?: number;
 	codec?: VideoCodec;
 	quality?: Quality;
 	alpha?: 'discard' | 'keep'; // Defaults to 'discard'
@@ -231,7 +232,11 @@ By default, Mediabunny will try to make use of rotation and flip metadata in the
 
 ### Adjusting frame rate
 
-The `frameRate` property can be used to set the frame rate of the output video in Hz. If not specified, the original input frame rate will be used (which may be variable).
+By default, conversion preserves the input frame timing. Set `frameRate` to produce a constant frame rate in Hz.
+
+Use `maxFrameRate` to drop excess frames while preserving the timestamps of retained frames. For example, `video: { maxFrameRate: 30 }` keeps a 24 fps section intact and takes every other frame in a 60 fps section. It never fills gaps with duplicates.
+
+The limit applies over time. Individual frames can be closer together than `1 / maxFrameRate` seconds because their timestamps stay on the input timeline. Selection happens before resizing and `process`. Both options force transcoding and are mutually exclusive.
 
 ### Transcoding video
 
