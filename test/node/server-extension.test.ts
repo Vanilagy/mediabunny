@@ -2222,6 +2222,57 @@ describe('Video', async () => {
 			await conversion.execute();
 		});
 
+		test('Reuse a graph within a track and release it on finalization', async () => {
+			const alloc = vi.spyOn(NodeAv.FilterGraph.prototype, 'alloc');
+			const free = vi.spyOn(NodeAv.FilterGraph.prototype, 'free');
+			const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+			const source = new VideoSampleSource({
+				codec: 'avc',
+				bitrate: 1e6,
+				hardwareAcceleration: 'prefer-software',
+				transform: { width: 64 },
+			});
+			output.addVideoTrack(source);
+			await output.start();
+
+			for (let i = 0; i < 3; i++) {
+				using sample = makeSample();
+				sample.setTimestamp(i / 30);
+				await source.add(sample);
+			}
+			expect(alloc).toHaveBeenCalledTimes(1);
+			expect(free).not.toHaveBeenCalled();
+			await output.finalize();
+			expect(free).toHaveBeenCalledTimes(1);
+		});
+
+		test('Cancel during a transform releases the graph only after the native call returns', async () => {
+			const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+			const source = new VideoSampleSource({
+				codec: 'avc',
+				bitrate: 1e6,
+				transform: { width: 64 },
+			});
+			output.addVideoTrack(source);
+			await output.start();
+
+			const free = vi.spyOn(NodeAv.FilterGraph.prototype, 'free');
+			using sample = makeSample();
+			await source.add(sample);
+			const getFrame = vi.spyOn(NodeAv.FilterContext.prototype, 'buffersinkGetFrame');
+			getFrame.mockImplementationOnce(async function (this: NodeAv.FilterContext, frame) {
+				await output.cancel();
+				expect(free).not.toHaveBeenCalled();
+				getFrame.mockRestore();
+				return this.buffersinkGetFrame(frame);
+			});
+
+			sample.setTimestamp(1 / 30);
+			await source.add(sample);
+			expect(output.state).toBe('canceled');
+			expect(free).toHaveBeenCalledTimes(1);
+		});
+
 		test('Transform keeps per-sample encode options', async () => {
 			const output = new Output({
 				format: new Mp4OutputFormat(),

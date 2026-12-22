@@ -1695,6 +1695,10 @@ export class VideoSample implements Disposable {
 			alpha: options.alpha ?? 'keep',
 		};
 
+		if (options._lifetime) {
+			description._lifetime = options._lifetime;
+		}
+
 		// Description's finalized; let's see if a registered transformer wants to handle it
 		for (const transformer of registeredVideoSampleTransformers) {
 			let result = transformer(this, description);
@@ -1796,6 +1800,8 @@ export class VideoSample implements Disposable {
  * @public
  */
 export type VideoSampleTransformOptions = {
+	/** @internal */
+	_lifetime?: AbortSignal;
 	/**
 	 * The width in pixels to resize the frames to. If height is not set, it will be deduced
 	 * automatically based on aspect ratio.
@@ -1854,6 +1860,8 @@ export type VideoSampleTransformOptions = {
  * @public
  */
 export type VideoSampleTransformationDescription = {
+	/** @internal */
+	_lifetime?: AbortSignal;
 	/** The width in pixels to resize the frames to. */
 	width: number;
 	/** The height in pixels to resize the frames to. */
