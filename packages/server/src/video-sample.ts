@@ -273,30 +273,70 @@ const UNSUBSAMPLED_PIXEL_FORMATS = [
 	'bgr0',
 ].join('|');
 
+const createGraph = async (srcArgs: string, filters: string) => {
+	const graph = new NodeAv.FilterGraph();
+	graph.alloc();
+	try {
+		const bufferSrc = graph.createFilter(NodeAv.Filter.getByName('buffer')!, 'src', srcArgs);
+		const bufferSink = graph.createFilter(NodeAv.Filter.getByName('buffersink')!, 'sink');
+		assert(bufferSrc && bufferSink);
+
+		// The naming here looks inverted but matches FFmpeg's parse semantics: from the parsed chain's
+		// perspective, its inputs are fed by the graph's existing outputs (the buffer src), and its outputs
+		// feed the graph's existing inputs (the buffer sink).
+		const outputs = NodeAv.FilterInOut.createList([{ name: 'in', filterCtx: bufferSrc, padIdx: 0 }]);
+		const inputs = NodeAv.FilterInOut.createList([{ name: 'out', filterCtx: bufferSink, padIdx: 0 }]);
+
+		const parseRet = graph.parsePtr(`[in]${filters}[out]`, inputs, outputs);
+		NodeAv.FFmpegError.throwIfError(parseRet, 'FilterGraph.parsePtr');
+
+		const configRet = await graph.config();
+		NodeAv.FFmpegError.throwIfError(configRet, 'FilterGraph.config');
+		return { graph, bufferSrc, bufferSink };
+	} catch (error) {
+		graph.free();
+		throw error;
+	}
+};
+
+type ConfiguredGraph = Awaited<ReturnType<typeof createGraph>>;
+type GraphSlot = { key: string; idle: ConfiguredGraph | null };
+
+const slots = new WeakMap<AbortSignal, GraphSlot>();
+
+const getSlot = (lifetime: AbortSignal) => {
+	const existing = slots.get(lifetime);
+	if (existing) {
+		return existing;
+	}
+
+	const slot: GraphSlot = { key: '', idle: null };
+	slots.set(lifetime, slot);
+	lifetime.addEventListener('abort', () => {
+		slot.idle?.graph.free();
+		slots.delete(lifetime);
+	}, { once: true });
+	return slot;
+};
+
 export const transformVideoSample = async (
 	sample: VideoSample,
 	description: VideoSampleTransformationDescription,
 ): Promise<VideoSample | null> => {
-	let srcFrame: NodeAv.Frame;
-	let srcFrameOwned = false;
-
-	if (sample._data instanceof AvFrameVideoSampleResource) {
-		srcFrame = sample._data.frame;
-	} else {
-		if (sample.format === null) {
-			return null;
-		}
-
-		srcFrame = new NodeAv.Frame();
-		srcFrame.alloc();
-		srcFrameOwned = true;
+	const resource = sample._data;
+	if (!(resource instanceof AvFrameVideoSampleResource) && sample.format === null) {
+		return null;
 	}
 
-	const graph = new NodeAv.FilterGraph();
-	graph.alloc();
-
+	// Keep our own reference while native operations are in flight, even if the source is canceled.
+	const srcFrame = new NodeAv.Frame();
+	srcFrame.alloc();
+	let active: ConfiguredGraph | null = null;
+	let dstFrame: NodeAv.Frame | null = null;
 	try {
-		if (srcFrameOwned) {
+		if (resource instanceof AvFrameVideoSampleResource) {
+			NodeAv.FFmpegError.throwIfError(srcFrame.ref(resource.frame), 'Frame.ref');
+		} else {
 			await copyVideoSampleToAvFrame(sample, srcFrame, null);
 		}
 
@@ -381,36 +421,35 @@ export const transformVideoSample = async (
 			+ `:colorspace=${srcFrame.colorSpace}`
 			+ `:range=${srcFrame.colorRange}`;
 
-		const bufferSrc = graph.createFilter(NodeAv.Filter.getByName('buffer')!, 'src', srcArgs);
-		const bufferSink = graph.createFilter(NodeAv.Filter.getByName('buffersink')!, 'sink');
-		assert(bufferSrc && bufferSink);
+		const filters = chain.join(',');
+		const lifetime = description._lifetime;
+		const slot = lifetime && !lifetime.aborted && !srcFrame.hwFramesCtx ? getSlot(lifetime) : null;
+		const key = `${srcArgs}|${filters}|${srcFrame.colorPrimaries}:${srcFrame.colorTrc}`
+			+ `:${srcFrame.chromaLocation}:${srcFrame.alphaMode}`;
 
-		// The naming here looks inverted but matches FFmpeg's parse semantics: from the parsed chain's
-		// perspective, its inputs are fed by the graph's existing outputs (the buffer src), and its outputs
-		// feed the graph's existing inputs (the buffer sink).
-		const outputs = NodeAv.FilterInOut.createList([{ name: 'in', filterCtx: bufferSrc, padIdx: 0 }]);
-		const inputs = NodeAv.FilterInOut.createList([{ name: 'out', filterCtx: bufferSink, padIdx: 0 }]);
+		// A graph belongs either to this call or to the stream. Closing the stream must never free
+		// a graph that a native call is still using.
+		if (slot?.idle) {
+			if (slot.key === key) {
+				active = slot.idle;
+			} else {
+				slot.idle.graph.free();
+			}
+			slot.idle = null;
+		}
+		active ??= await createGraph(srcArgs, filters);
+		const { bufferSrc, bufferSink } = active;
 
-		const parseRet = graph.parsePtr(`[in]${chain.join(',')}[out]`, inputs, outputs);
-		NodeAv.FFmpegError.throwIfError(parseRet, 'FilterGraph.parsePtr');
-
-		const configRet = await graph.config();
-		NodeAv.FFmpegError.throwIfError(configRet, 'FilterGraph.config');
-
-		// Without KEEP_REF, the graph would take the frame's buffers away from the sample
-		const addRet = await bufferSrc.buffersrcAddFrame(srcFrame, NodeAv.AV_BUFFERSRC_FLAG_KEEP_REF);
+		const addRet = await bufferSrc.buffersrcAddFrame(srcFrame);
 		NodeAv.FFmpegError.throwIfError(addRet, 'buffersrcAddFrame');
 
-		// Flush - we only ever push a single frame through this graph.
-		await bufferSrc.buffersrcAddFrame(null);
-
-		const dstFrame = new NodeAv.Frame();
+		// All filters above produce exactly one frame immediately. Sending EOF would seal the graph.
+		dstFrame = new NodeAv.Frame();
 		dstFrame.alloc();
-
 		const getRet = await bufferSink.buffersinkGetFrame(dstFrame);
 		NodeAv.FFmpegError.throwIfError(getRet, 'buffersinkGetFrame');
 
-		return new VideoSample(new AvFrameVideoSampleResource(dstFrame), {
+		const result = new VideoSample(new AvFrameVideoSampleResource(dstFrame), {
 			timestamp: sample.timestamp,
 			duration: sample.duration,
 			// Baked in by the filter graph:
@@ -418,11 +457,17 @@ export const transformVideoSample = async (
 			flip: false,
 			encodeOptions: sample.encodeOptions,
 		});
-	} finally {
-		graph.free();
+		dstFrame = null;
 
-		if (srcFrameOwned) {
-			srcFrame.free();
+		if (slot && !lifetime?.aborted && !slot.idle) {
+			slot.key = key;
+			slot.idle = active;
+			active = null;
 		}
+		return result;
+	} finally {
+		dstFrame?.free();
+		active?.graph.free();
+		srcFrame.free();
 	}
 };
