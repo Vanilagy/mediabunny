@@ -79,6 +79,14 @@ export abstract class Source extends EventEmitter<SourceEvents> {
 	): MaybePromise<ReadResult | null>;
 	/** @internal */
 	abstract _dispose(): void;
+	/**
+	 * Whether data can only be read front to back, meaning data that's been moved past might not be readable anymore.
+	 * @internal
+	 */
+	_isSequential() {
+		return false;
+	}
+
 	/** @internal */
 	_disposed = false;
 	/** @internal */
@@ -940,6 +948,11 @@ export class UrlSource extends PathedSource {
 		}
 
 		return clamp(baseSize - this._offset, 0, this._length ?? Infinity);
+	}
+
+	/** @internal */
+	override _isSequential() {
+		return this._sequentialBacking !== null;
 	}
 
 	/** @internal */
@@ -1928,6 +1941,11 @@ export class ReadableStreamSource extends Source {
 	/** @internal */
 	_getFileSize(): number | null {
 		return this._endIndex; // Starts out as null, meaning this source is unsized
+	}
+
+	/** @internal */
+	override _isSequential() {
+		return true;
 	}
 
 	/** @internal */
@@ -2974,6 +2992,11 @@ export class RangedSource extends Source {
 		}
 
 		return Math.max(baseSize - this._offset, 0);
+	}
+
+	/** @internal */
+	override _isSequential() {
+		return this._baseSource._isSequential();
 	}
 
 	/** @internal */
