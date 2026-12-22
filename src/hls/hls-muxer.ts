@@ -21,7 +21,7 @@ import {
 	toDataView,
 	UNDETERMINED_LANGUAGE,
 } from '../misc';
-import { Muxer } from '../muxer';
+import { Muxer, OutputFormat } from '../muxer';
 import {
 	Output,
 	OutputAudioTrack,
@@ -35,7 +35,6 @@ import {
 	HlsOutputFormatOptions,
 	HlsOutputPlaylistInfo,
 	HlsOutputSegmentInfo,
-	OutputFormat,
 } from '../output-format';
 import { Writer } from '../writer';
 import { EncodedPacket } from '../packet';

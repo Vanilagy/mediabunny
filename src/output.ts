@@ -19,8 +19,7 @@ import {
 	TransformationMatrix,
 } from './misc';
 import { MetadataTags, TrackDisposition, validateMetadataTags, validateTrackDisposition } from './metadata';
-import { Muxer } from './muxer';
-import { OutputFormat } from './output-format';
+import { Muxer, OutputFormat } from './muxer';
 import { AudioSource, MediaSource, SubtitleSource, VideoSource } from './media-source';
 import { PathedTarget, Target, TargetRequest } from './target';
 import { Writer } from './writer';

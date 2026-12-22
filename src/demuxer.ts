@@ -41,3 +41,39 @@ export abstract class Demuxer {
 		// Can be overridden
 	}
 }
+
+/**
+ * Base class representing an input media file format.
+ * @group Input formats
+ * @public
+ */
+export abstract class InputFormat {
+	/** @internal */
+	abstract _getMatchPosition(input: Input): Promise<number | null>; // Where the format's data starts, if at all
+
+	/** @internal */
+	abstract _createDemuxer(input: Input): Demuxer;
+
+	/** Returns the name of the input format. */
+	abstract get name(): string;
+	/** Returns the typical base MIME type of the input format. */
+	abstract get mimeType(): string;
+	/**
+	 * Whether this input format's tracks store timestamped media data. When `true`, the timestamps of read packets
+	 * come from the file, allowing things like gaps in media data or non-zero start times. When `false`, the format's
+	 * media data implicitly starts at zero and follows an implicit sequential timing from there, using the intrinsic
+	 * durations of the media data.
+	 */
+	abstract get supportsTimestampedMediaData(): boolean;
+
+	/**
+	 * Provided for tree-shakable checking.
+	 * @internal
+	 */
+	_isIsobmff = false;
+	/**
+	 * Lets the HLS demuxer check for HLS formats without importing them, which would be a circular import.
+	 * @internal
+	 */
+	_isHls = false;
+}

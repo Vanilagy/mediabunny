@@ -6,8 +6,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { Demuxer, DurationMetadataRequestOptions } from './demuxer';
-import { InputFormat, InputFormatOptions, validateInputFormatOptions } from './input-format';
+import { Demuxer, DurationMetadataRequestOptions, InputFormat } from './demuxer';
+import { InputFormatOptions } from './input-format';
 import {
 	InputAudioTrack,
 	InputAudioTrackBacking,
@@ -67,6 +67,31 @@ export type InputOptions<S extends Source = Source> = {
 
 	/** Can be used to specify additional per-format configuration. */
 	formatOptions?: InputFormatOptions;
+};
+
+const validateInputFormatOptions = (options: InputFormatOptions, prefix: string) => {
+	if (!options || typeof options !== 'object') {
+		throw new TypeError(`${prefix}, when provided, must be an object.`);
+	}
+	if (options.isobmff !== undefined) {
+		if (!options.isobmff || typeof options.isobmff !== 'object') {
+			throw new TypeError(`${prefix}.isobmff, when provided, must be an object.`);
+		}
+		if (options.isobmff.resolveKeyId !== undefined && typeof options.isobmff.resolveKeyId !== 'function') {
+			throw new TypeError(`${prefix}.isobmff.resolveKeyId, when provided, must be a function.`);
+		}
+	}
+	if (options.hls !== undefined) {
+		if (!options.hls || typeof options.hls !== 'object') {
+			throw new TypeError(`${prefix}.hls, when provided, must be an object.`);
+		}
+		if (
+			options.hls.offsetTimestampsByDateTime !== undefined
+			&& typeof options.hls.offsetTimestampsByDateTime !== 'boolean'
+		) {
+			throw new TypeError(`${prefix}.hls.offsetTimestampsByDateTime, when provided, must be a boolean.`);
+		}
+	}
 };
 
 type SourceCacheEntry = {

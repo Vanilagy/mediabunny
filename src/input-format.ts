@@ -6,7 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { Demuxer } from './demuxer';
+import { Demuxer, InputFormat } from './demuxer';
 import { Input } from './input';
 import { IsobmffDemuxer } from './isobmff/isobmff-demuxer';
 import type { PsshBox } from './isobmff/isobmff-misc';
@@ -40,42 +40,6 @@ import { HlsDemuxer } from './hls/hls-demuxer';
 import { HLS_MIME_TYPE } from './hls/hls-misc';
 import { PathedSource } from './source';
 import { isThenable, MaybePromise } from './misc';
-
-/**
- * Base class representing an input media file format.
- * @group Input formats
- * @public
- */
-export abstract class InputFormat {
-	/** @internal */
-	abstract _getMatchPosition(input: Input): Promise<number | null>; // Where the format's data starts, if at all
-
-	/** @internal */
-	abstract _createDemuxer(input: Input): Demuxer;
-
-	/** Returns the name of the input format. */
-	abstract get name(): string;
-	/** Returns the typical base MIME type of the input format. */
-	abstract get mimeType(): string;
-	/**
-	 * Whether this input format's tracks store timestamped media data. When `true`, the timestamps of read packets
-	 * come from the file, allowing things like gaps in media data or non-zero start times. When `false`, the format's
-	 * media data implicitly starts at zero and follows an implicit sequential timing from there, using the intrinsic
-	 * durations of the media data.
-	 */
-	abstract get supportsTimestampedMediaData(): boolean;
-
-	/**
-	 * Provided for tree-shakable checking.
-	 * @internal
-	 */
-	_isIsobmff = false;
-	/**
-	 * Lets the HLS demuxer check for HLS formats without importing them, which would be a circular import.
-	 * @internal
-	 */
-	_isHls = false;
-}
 
 /**
  * Format representing files compatible with the ISO base media file format (ISOBMFF), like MP4 or MOV files.
@@ -766,29 +730,4 @@ export type HlsInputFormatOptions = {
 	 * wall-clock Unix timestamps via {@link InputTrack.getUnixTimeForTimestamp}.
 	 */
 	offsetTimestampsByDateTime?: boolean;
-};
-
-export const validateInputFormatOptions = (options: InputFormatOptions, prefix: string) => {
-	if (!options || typeof options !== 'object') {
-		throw new TypeError(`${prefix}, when provided, must be an object.`);
-	}
-	if (options.isobmff !== undefined) {
-		if (!options.isobmff || typeof options.isobmff !== 'object') {
-			throw new TypeError(`${prefix}.isobmff, when provided, must be an object.`);
-		}
-		if (options.isobmff.resolveKeyId !== undefined && typeof options.isobmff.resolveKeyId !== 'function') {
-			throw new TypeError(`${prefix}.isobmff.resolveKeyId, when provided, must be a function.`);
-		}
-	}
-	if (options.hls !== undefined) {
-		if (!options.hls || typeof options.hls !== 'object') {
-			throw new TypeError(`${prefix}.hls, when provided, must be an object.`);
-		}
-		if (
-			options.hls.offsetTimestampsByDateTime !== undefined
-			&& typeof options.hls.offsetTimestampsByDateTime !== 'boolean'
-		) {
-			throw new TypeError(`${prefix}.hls.offsetTimestampsByDateTime, when provided, must be a boolean.`);
-		}
-	}
 };

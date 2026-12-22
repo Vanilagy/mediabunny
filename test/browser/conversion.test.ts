@@ -9,9 +9,9 @@ import {
 	Mp4OutputFormat,
 	MpegTsOutputFormat,
 	OggOutputFormat,
-	OutputFormat,
 	WavOutputFormat,
 } from '../../src/output-format.js';
+import { OutputFormat } from '../../src/muxer.js';
 import { Output, OutputTrackGroup } from '../../src/output.js';
 import { BufferSource, CustomPathedSource, Source, UrlSource } from '../../src/source.js';
 import { expect, test, vi } from 'vitest';

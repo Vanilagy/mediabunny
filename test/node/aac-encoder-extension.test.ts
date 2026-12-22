@@ -8,7 +8,8 @@ import { BufferTarget } from '../../src/target.js';
 import { canEncode, Quality } from '../../src/encode.js';
 import { AudioSampleSource } from '../../src/media-source.js';
 import { AudioSampleSink, EncodedPacketSink } from '../../src/media-sink.js';
-import { AdtsOutputFormat, Mp4OutputFormat, OutputFormat } from '../../src/output-format.js';
+import { OutputFormat } from '../../src/muxer.js';
+import { AdtsOutputFormat, Mp4OutputFormat } from '../../src/output-format.js';
 import { AudioSample } from '../../src/sample.js';
 import { EncodedPacket } from '../../src/packet.js';
 import {

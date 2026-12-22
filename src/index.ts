@@ -37,7 +37,6 @@ export {
 	type OutputEvents,
 } from './output';
 export {
-	OutputFormat,
 	AdtsOutputFormat,
 	type AdtsOutputFormatOptions,
 	CmafOutputFormat,
@@ -185,6 +184,9 @@ export {
 	ALL_TRACK_TYPES,
 } from './output';
 export {
+	OutputFormat,
+} from './muxer';
+export {
 	Source,
 	type SourceEvents,
 	SourceRef,
@@ -210,6 +212,8 @@ export {
 } from './source';
 export {
 	InputFormat,
+} from './demuxer';
+export {
 	type InputFormatOptions,
 	AdtsInputFormat,
 	FlacInputFormat,
