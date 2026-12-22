@@ -274,6 +274,7 @@ class VideoEncoderWrapper {
 
 	// Frame rate normalization state
 	private frameRateLastSample: VideoSample | null = null;
+	private frameRateLastEncodeOptions?: VideoEncoderEncodeOptions;
 	private frameRateLastTimestamp: number | null = null;
 	private frameRateLastEndTimestamp: number | null = null;
 
@@ -424,11 +425,12 @@ class VideoEncoderWrapper {
 						// Same frame rate slot, replace stored sample with the newer one
 						this.frameRateLastSample.close();
 						this.frameRateLastSample = videoSample.clone();
+						this.frameRateLastEncodeOptions = encodeOptions && { ...encodeOptions };
 						this.frameRateLastEndTimestamp = originalEndTimestamp;
 						return;
 					} else {
 						// Pad the gap by repeating the previous frame
-						await this.padFrameRate(alignedTimestamp, encodeOptions);
+						await this.padFrameRate(alignedTimestamp);
 					}
 				}
 
@@ -448,6 +450,8 @@ class VideoEncoderWrapper {
 
 				this.frameRateLastSample?.close();
 				this.frameRateLastSample = videoSample.clone();
+				this.frameRateLastEncodeOptions = encodeOptions && { ...encodeOptions };
+				this.clearKeyFrameRequest();
 				this.frameRateLastTimestamp = alignedTimestamp;
 				this.frameRateLastEndTimestamp = originalEndTimestamp;
 			}
@@ -685,8 +689,19 @@ class VideoEncoderWrapper {
 		}
 	}
 
+	// Keep codec options for repetitions, but apply explicit key frame flags only on first use.
+	private clearKeyFrameRequest() {
+		const sample = this.frameRateLastSample!;
+		if (sample.encodeOptions.keyFrame !== undefined) {
+			sample.setEncodeOptions({ ...sample.encodeOptions, keyFrame: undefined });
+		}
+		if (this.frameRateLastEncodeOptions) {
+			delete this.frameRateLastEncodeOptions.keyFrame;
+		}
+	}
+
 	/** Repeats the last frame rate sample to fill the gap up to the given timestamp. */
-	private async padFrameRate(until: number, encodeOptions?: VideoEncoderEncodeOptions) {
+	private async padFrameRate(until: number) {
 		const frameRate = this.encodingConfig.transform!.frameRate!;
 		assert(this.frameRateLastSample);
 
@@ -696,7 +711,11 @@ class VideoEncoderWrapper {
 			using sample = this.frameRateLastSample.clone();
 			sample.setTimestamp(this.frameRateLastTimestamp! + i / frameRate);
 			sample.setDuration(1 / frameRate);
-			await this.processAndEncode(sample, encodeOptions);
+			// A same-slot replacement can first be used during padding.
+			await this.processAndEncode(sample, this.frameRateLastEncodeOptions);
+			if (i === 1 && this.frameRateLastSample) {
+				this.clearKeyFrameRequest();
+			}
 		}
 	}
 
