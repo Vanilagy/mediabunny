@@ -9,7 +9,6 @@
 import { TrackType } from '../output';
 import {
 	determineAudioPacketType,
-	getAudioPacketDuration,
 	extractAv1CodecInfoFromPacket,
 	extractDtsFourCcFromPacket,
 	extractAvcDecoderConfigurationRecord,
@@ -25,6 +24,7 @@ import {
 	extractAudioCodecString,
 	extractColorSpace,
 	extractVideoCodecString,
+	getAudioPacketDuration,
 	MediaCodec,
 	OPUS_SAMPLE_RATE,
 	PRORES_FOURCCS,
