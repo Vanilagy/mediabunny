@@ -417,7 +417,7 @@ class VideoEncoderWrapper {
 			if (frameRate !== undefined) {
 				// Apply frame rate normalization
 				const originalEndTimestamp = videoSample.timestamp + videoSample.duration;
-				const alignedTimestamp = floorToDivisor(videoSample.timestamp, frameRate);
+				const alignedTimestamp = this.alignFrameTimestamp(videoSample.timestamp);
 
 				if (this.frameRateLastSample !== null) {
 					if (alignedTimestamp <= this.frameRateLastTimestamp!) {
@@ -683,6 +683,22 @@ class VideoEncoderWrapper {
 				}
 			}
 		}
+	}
+
+	private alignFrameTimestamp(timestamp: number) {
+		const { frameRate, _inputTimeResolution } = this.encodingConfig.transform!;
+		assert(frameRate !== undefined);
+
+		if (_inputTimeResolution !== undefined) {
+			// WebM can store the 100.1 ms frame at 30000/1001 fps as 100 ms. Allow half an input tick
+			// of rounding error, but never advance beyond the nearest output frame.
+			const nearest = roundToDivisor(timestamp, frameRate);
+			if (Math.abs(nearest - timestamp) <= 0.5 / _inputTimeResolution) {
+				return nearest;
+			}
+		}
+
+		return floorToDivisor(timestamp, frameRate);
 	}
 
 	/** Repeats the last frame rate sample to fill the gap up to the given timestamp. */
@@ -1123,8 +1139,7 @@ class VideoEncoderWrapper {
 				const release = await this.addMutex.acquire();
 				try {
 					if (this.frameRateLastSample) {
-						const frameRate = this.encodingConfig.transform!.frameRate!;
-						const alignedEnd = floorToDivisor(this.frameRateLastEndTimestamp!, frameRate);
+						const alignedEnd = this.alignFrameTimestamp(this.frameRateLastEndTimestamp!);
 						await this.padFrameRate(alignedEnd);
 					}
 				} finally {
