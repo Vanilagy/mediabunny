@@ -2045,11 +2045,11 @@ export class Conversion {
 				? this._startTimestamp
 				: copyStartPacket?.timestamp ?? this._startTimestamp;
 
-			// Frames map 1:1 to packets, so the input's packet rate is a good stand-in unless the frame rate is changed
+			// Use the output rate or cap because the first packets can underestimate later variable-rate sections.
 			maximumPacketCount = await this._estimateMaximumPacketCount(
 				track,
 				startTimestamp,
-				trackOptions.frameRate ?? null,
+				trackOptions.frameRate ?? trackOptions.maxFrameRate ?? null,
 			);
 		}
 
