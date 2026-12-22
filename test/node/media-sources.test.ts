@@ -187,6 +187,55 @@ test('Muxer error for a packet emitted during the encoder flush', async () => {
 	await expect(output.finalize()).rejects.toThrow('Timestamps cannot be smaller');
 });
 
+test('Padding uses the key frame interval instead of requests on neighboring frames', async () => {
+	const frames: VideoEncoderEncodeOptions[] = [];
+	useTestEncoder({ encode: (_encoder, _sample, options) => frames.push(options) });
+
+	const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+	const source = new VideoSampleSource({
+		codec: 'vp9',
+		quality: new Quality('medium'),
+		keyFrameInterval: 1,
+		transform: {
+			frameRate: 2,
+			process: (sample) => {
+				if (sample.timestamp !== 1) {
+					return sample;
+				}
+				const result = sample.clone();
+				result.setEncodeOptions({});
+				return result;
+			},
+		},
+	});
+	output.addVideoTrack(source);
+	await output.start();
+
+	using sample = new VideoSample(new Uint8Array(16), {
+		format: 'RGBA', codedWidth: 2, codedHeight: 2, timestamp: 0, duration: 0.5,
+		encodeOptions: { keyFrame: true },
+	});
+	await source.add(sample, { vp9: { quantizer: 20 } });
+	sample.setTimestamp(1.5);
+	sample.setEncodeOptions({});
+	await source.add(sample, { vp9: { quantizer: 30 } });
+	sample.setTimestamp(3.5);
+	await source.add(sample, { keyFrame: true, vp9: { quantizer: 40 } });
+
+	// A replacement in the same slot is first presented during final padding.
+	sample.setTimestamp(3.75);
+	sample.setDuration(1.75);
+	await source.add(sample, { keyFrame: false });
+	await output.finalize();
+
+	expect(frames.map(frame => frame.keyFrame)).toEqual([
+		true, false, true, false, true, false, true, true, false, false, true,
+	]);
+	expect(frames.slice(0, 3).map(frame => frame.vp9?.quantizer)).toEqual([20, 20, 20]);
+	expect(frames[6]!.vp9?.quantizer).toBe(30);
+	expect(frames[7]!.vp9?.quantizer).toBe(40);
+});
+
 test('Frame rate normalization with overlapping adds', async () => {
 	const timestamps: number[] = [];
 	useTestEncoder({
