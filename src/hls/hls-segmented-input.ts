@@ -51,7 +51,7 @@ import {
 	TAG_TARGETDURATION,
 	TIMESTAMP_PRIV_OWNER,
 } from './hls-misc';
-import { HlsInputFormat, type InputFormatOptions } from '../input-format';
+import type { InputFormatOptions } from '../input-format';
 import { parsePsshBoxContents, psshBoxesAreEqual, type PsshBox } from '../isobmff/isobmff-misc';
 import {
 	createTimestampWrapInfo,
@@ -794,7 +794,7 @@ export class HlsSegmentedInput extends SegmentedInput {
 				},
 			),
 			// Do not allow recursive HLS. Cool on paper, but allows for nasty infinite-depth request trees.
-			formats: this.input._formats.filter(x => !(x instanceof HlsInputFormat)),
+			formats: this.input._formats.filter(x => !x._isHls),
 			initInput: initInput ?? undefined,
 			formatOptions,
 		});

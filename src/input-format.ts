@@ -70,6 +70,11 @@ export abstract class InputFormat {
 	 * @internal
 	 */
 	_isIsobmff = false;
+	/**
+	 * Lets the HLS demuxer check for HLS formats without importing them, which would be a circular import.
+	 * @internal
+	 */
+	_isHls = false;
 }
 
 /**
@@ -614,6 +619,9 @@ export class HlsInputFormat extends InputFormat {
 	get supportsTimestampedMediaData() {
 		return true;
 	}
+
+	/** @internal */
+	override _isHls = true;
 }
 
 /**

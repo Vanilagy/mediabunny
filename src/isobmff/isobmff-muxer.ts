@@ -29,7 +29,7 @@ import { Output, OutputAudioTrack, OutputSubtitleTrack, OutputTrack, OutputVideo
 import { Writer } from '../writer';
 import { BufferTarget } from '../target';
 import { assert, computeRationalApproximation, last, promiseWithResolvers, Rational, simplifyRational } from '../misc';
-import { IsobmffOutputFormatOptions, IsobmffOutputFormat, MovOutputFormat, CmafOutputFormat } from '../output-format';
+import { IsobmffOutputFormatOptions, IsobmffOutputFormat } from '../output-format';
 import { inlineTimestampRegex, SubtitleConfig, SubtitleCue, SubtitleMetadata } from '../subtitles';
 import {
 	aacChannelMap,
@@ -223,10 +223,10 @@ export class IsobmffMuxer extends Muxer {
 
 		this.format = format;
 		this.formatOptions = { ...format._options };
-		this.isQuickTime = format instanceof MovOutputFormat;
-		this.isCmaf = format instanceof CmafOutputFormat;
+		this.isQuickTime = format._isQuickTime;
+		this.isCmaf = format._isCmaf;
 		this.minimumFragmentDuration = this.formatOptions.minimumFragmentDuration
-			?? (format instanceof CmafOutputFormat ? Infinity : 1);
+			?? (format._isCmaf ? Infinity : 1);
 
 		this.auxWriter.start();
 	}

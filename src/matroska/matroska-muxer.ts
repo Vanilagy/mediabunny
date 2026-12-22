@@ -228,7 +228,7 @@ export class MatroskaMuxer extends Muxer {
 			{ id: EBMLId.EBMLReadVersion, data: 1 },
 			{ id: EBMLId.EBMLMaxIDLength, data: 4 },
 			{ id: EBMLId.EBMLMaxSizeLength, data: 8 },
-			{ id: EBMLId.DocType, data: this.format instanceof WebMOutputFormat ? 'webm' : 'matroska' },
+			{ id: EBMLId.DocType, data: this.format._isWebM ? 'webm' : 'matroska' },
 			{ id: EBMLId.DocTypeVersion, data: 4 },
 			{ id: EBMLId.DocTypeReadVersion, data: 2 },
 		] };
@@ -359,7 +359,7 @@ export class MatroskaMuxer extends Muxer {
 				} else if (trackData.info.decoderConfig.codec === 'dtsl') {
 					codecId = 'A_DTS/LOSSLESS';
 				}
-			} else if (trackData.type === 'subtitle' && this.format instanceof WebMOutputFormat) {
+			} else if (trackData.type === 'subtitle' && this.format._isWebM) {
 				// WebM has its own Codec ID for WebVTT, instead of Matroska's. So weird
 				codecId = 'D_WEBVTT/SUBTITLES';
 			}
@@ -397,7 +397,7 @@ export class MatroskaMuxer extends Muxer {
 					: null,
 				{ id: EBMLId.FlagLacing, data: 0 },
 				(trackData.type === 'video' && trackData.info.alphaMode)
-				|| (trackData.type === 'subtitle' && !(this.format instanceof WebMOutputFormat))
+				|| (trackData.type === 'subtitle' && !this.format._isWebM)
 					? { id: EBMLId.MaxBlockAdditionID, data: 1 } // Must be declared if it's used
 					: null,
 				{ id: EBMLId.Language, data: trackData.track.metadata.languageCode ?? UNDETERMINED_LANGUAGE },
@@ -849,7 +849,7 @@ export class MatroskaMuxer extends Muxer {
 		});
 
 		return buildMatroskaMimeType({
-			isWebM: this.format instanceof WebMOutputFormat,
+			isWebM: this.format._isWebM,
 			hasVideo: this.trackDatas.some(x => x.type === 'video'),
 			hasAudio: this.trackDatas.some(x => x.type === 'audio'),
 			codecStrings,
@@ -1150,7 +1150,7 @@ export class MatroskaMuxer extends Muxer {
 			});
 
 			let subtitleChunk: InternalMediaChunk;
-			if (this.format instanceof WebMOutputFormat) {
+			if (this.format._isWebM) {
 				// WebM puts the identifier and settings in front of the cue text, and has no place for notes
 				const body = textEncoder.encode(`${cue.identifier ?? ''}\n${cue.settings ?? ''}\n${bodyText}`);
 				subtitleChunk = this.createInternalChunk(body, cue.timestamp, cue.duration, 'key');
@@ -1281,7 +1281,7 @@ export class MatroskaMuxer extends Muxer {
 		if (relativeTimestamp < MIN_CLUSTER_TIMESTAMP_MS) {
 			// The block lies too far in the past, it's not representable within this cluster
 			if (!this.warnedAboutTooNegativeTimestamp) {
-				const formatName = this.format instanceof WebMOutputFormat ? 'WebM' : 'Matroska';
+				const formatName = this.format._isWebM ? 'WebM' : 'Matroska';
 				Logging._warn(
 					`Packets had to be discarded because their timestamp is too negative to represent in`
 					+ ` ${formatName}.`,

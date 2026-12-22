@@ -324,6 +324,14 @@ export abstract class IsobmffOutputFormat extends OutputFormat {
 	override _isFragmentedIsobmff(): boolean {
 		return this._options.fastStart === 'fragmented';
 	}
+
+	/**
+	 * Lets the muxer check the subclass without importing it, which would be a circular import.
+	 * @internal
+	 */
+	_isQuickTime = false;
+	/** @internal */
+	_isCmaf = false;
 }
 
 /**
@@ -439,6 +447,9 @@ export class CmafOutputFormat extends IsobmffOutputFormat {
 			...SUBTITLE_CODECS,
 		];
 	}
+
+	/** @internal */
+	override _isCmaf = true;
 }
 
 /**
@@ -480,6 +491,9 @@ export class MovOutputFormat extends IsobmffOutputFormat {
 
 		return '';
 	}
+
+	/** @internal */
+	override _isQuickTime = true;
 }
 
 /**
@@ -620,6 +634,12 @@ export class MkvOutputFormat extends OutputFormat {
 	get negativeTimestampSupport() {
 		return 'prefer-non-negative' as const;
 	}
+
+	/**
+	 * Lets the muxer check the subclass without importing it, which would be a circular import.
+	 * @internal
+	 */
+	_isWebM = false;
 }
 
 /**
@@ -673,6 +693,9 @@ export class WebMOutputFormat extends MkvOutputFormat {
 
 		return '';
 	}
+
+	/** @internal */
+	override _isWebM = true;
 }
 
 /**
