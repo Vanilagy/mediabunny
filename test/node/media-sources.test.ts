@@ -187,6 +187,41 @@ test('Muxer error for a packet emitted during the encoder flush', async () => {
 	await expect(output.finalize()).rejects.toThrow('Timestamps cannot be smaller');
 });
 
+test('Frame rate normalization preserves pictures with millisecond timestamps (#746)', async () => {
+	useTestEncoder({});
+	const frames: number[] = [];
+	const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+	const source = new VideoSampleSource({
+		codec: 'vp9',
+		quality: new Quality('medium'),
+		transform: {
+			frameRate: 30000 / 1001,
+			_inputTimeResolution: 1000,
+			process: async (sample) => {
+				const data = new Uint8Array(sample.allocationSize());
+				await sample.copyTo(data);
+				frames.push(data[0]!);
+				return sample;
+			},
+		},
+	});
+	output.addVideoTrack(source);
+	await output.start();
+
+	// The last picture spans two slots. The end at 200.2 ms is also rounded to milliseconds.
+	const ticks = [0, 33, 67, 100, 133, 200];
+	for (let i = 0; i < ticks.length - 1; i++) {
+		using sample = new VideoSample(new Uint8Array(16).fill(i), {
+			format: 'RGBA', codedWidth: 2, codedHeight: 2,
+			timestamp: ticks[i]! / 1000, duration: (ticks[i + 1]! - ticks[i]!) / 1000,
+		});
+		await source.add(sample);
+	}
+	await output.finalize();
+
+	expect(frames).toEqual([0, 1, 2, 3, 4, 4]);
+});
+
 test('Frame rate normalization with overlapping adds', async () => {
 	const timestamps: number[] = [];
 	useTestEncoder({
