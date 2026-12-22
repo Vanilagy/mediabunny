@@ -28,3 +28,6 @@ jobs:
 
       - name: Run ESLint
         run: npm run lint
+
+      - name: Check for circular imports
+        run: npm run check-circular-imports

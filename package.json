@@ -49,6 +49,7 @@
     "test-browser": "npm run pre-test && npm run test browser/",
     "pre-test": "tsx scripts/bundle.ts",
     "check": "./scripts/check.sh",
+    "check-circular-imports": "tsx scripts/check-circular-imports.ts",
     "check-docblocks": "tsx scripts/check-docblocks.ts dist/mediabunny.d.ts",
     "docs:dev": "npm run docs:generate && vitepress dev docs",
     "docs:build": "npm run build && npm run docs:generate && vitepress build docs && npm run examples:build && cp dist/mediabunny.d.ts dist-docs/",
