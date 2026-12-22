@@ -21,13 +21,10 @@ import {
 	VIDEO_CODECS,
 	VideoCodec,
 } from './codec';
-import { customAudioEncoders, customVideoEncoders } from './custom-coder';
+import { canEncodeAudioMemo, canEncodeVideoMemo, customAudioEncoders, customVideoEncoders } from './custom-coder';
 import { assert, clamp, getChromiumVersion, isFirefox, lerp, MaybePromise, Rotation } from './misc';
 import { EncodedPacket } from './packet';
 import { AudioSample, CropRectangle, validateCropRectangle, VideoSample, VideoSampleResource } from './sample';
-
-export const canEncodeVideoMemo = new Map<string, Promise<boolean>>();
-export const canEncodeAudioMemo = new Map<string, Promise<boolean>>();
 
 /**
  * Configuration object that controls video encoding. Can be used to set codec, quality, and more.

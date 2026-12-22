@@ -10,11 +10,14 @@ import {
 	Box,
 	free,
 	ftyp,
+	GLOBAL_TIMESCALE,
+	intoTimescale,
 	IsobmffBoxWriter,
 	mdat,
 	mfra,
 	moof,
 	moov,
+	presentationSpan,
 	sidx,
 	styp,
 	vtta,
@@ -63,7 +66,6 @@ import {
 import { buildIsobmffMimeType, TIMESTAMP_OFFSET } from './isobmff-misc';
 import { MAX_BOX_HEADER_SIZE, MIN_BOX_HEADER_SIZE } from './isobmff-reader';
 
-export const GLOBAL_TIMESCALE = 57600; // LCM of a bunch of common frame rates (24, 25, 30, 60, 144, ...)
 const MIN_CHUNK_DURATION = 0.5; // In seconds
 
 export type Sample = {
@@ -179,52 +181,6 @@ export type IsobmffTrackData = {
 export type IsobmffVideoTrackData = IsobmffTrackData & { type: 'video' };
 export type IsobmffAudioTrackData = IsobmffTrackData & { type: 'audio' };
 export type IsobmffSubtitleTrackData = IsobmffTrackData & { type: 'subtitle' };
-
-export type IsobmffMetadata = {
-	name?: string;
-};
-
-export const getTrackMetadata = (trackData: IsobmffTrackData) => {
-	const metadata: IsobmffMetadata = {};
-	const track = trackData.track as OutputTrack;
-
-	if (track.metadata.name !== undefined) {
-		metadata.name = track.metadata.name;
-	}
-
-	return metadata;
-};
-
-export const intoTimescale = (timeInSeconds: number, timescale: number, round = true) => {
-	const value = timeInSeconds * timescale;
-	return round ? Math.round(value) : value;
-};
-
-export const presentationSpan = (trackData: IsobmffTrackData) => {
-	if (trackData.samples.length === 0) {
-		return 0;
-	}
-
-	let minTimestamp = Infinity;
-	let maxEndTimestamp = -Infinity;
-
-	for (let i = 0; i < trackData.samples.length; i++) {
-		const sample = trackData.samples[i]!;
-
-		if (sample.timestamp < minTimestamp) {
-			minTimestamp = sample.timestamp;
-		}
-		if (sample.timestamp + sample.duration > maxEndTimestamp) {
-			maxEndTimestamp = sample.timestamp + sample.duration;
-		}
-	}
-
-	if (minTimestamp === Infinity) {
-		return 0;
-	}
-
-	return maxEndTimestamp - minTimestamp;
-};
 
 export class IsobmffMuxer extends Muxer {
 	format: IsobmffOutputFormat;

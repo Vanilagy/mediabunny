@@ -40,15 +40,11 @@ import {
 import { formatSubtitleTimestamp } from '../subtitles';
 import { Writer } from '../writer';
 import {
-	getTrackMetadata,
-	GLOBAL_TIMESCALE,
-	intoTimescale,
 	IsobmffAudioTrackData,
 	IsobmffMuxer,
 	IsobmffSubtitleTrackData,
 	IsobmffTrackData,
 	IsobmffVideoTrackData,
-	presentationSpan,
 	Sample,
 } from './isobmff-muxer';
 import {
@@ -60,8 +56,57 @@ import {
 	parseOpusIdentificationHeader,
 } from '../codec-data';
 import { MetadataTags, RichImageData } from '../metadata';
+import type { OutputTrack } from '../output';
 import { Bitstream } from '../../shared/bitstream';
 import { VERSIONED_NAME } from '../version';
+
+export const GLOBAL_TIMESCALE = 57600; // LCM of a bunch of common frame rates (24, 25, 30, 60, 144, ...)
+
+export type IsobmffMetadata = {
+	name?: string;
+};
+
+export const getTrackMetadata = (trackData: IsobmffTrackData) => {
+	const metadata: IsobmffMetadata = {};
+	const track = trackData.track as OutputTrack;
+
+	if (track.metadata.name !== undefined) {
+		metadata.name = track.metadata.name;
+	}
+
+	return metadata;
+};
+
+export const intoTimescale = (timeInSeconds: number, timescale: number, round = true) => {
+	const value = timeInSeconds * timescale;
+	return round ? Math.round(value) : value;
+};
+
+export const presentationSpan = (trackData: IsobmffTrackData) => {
+	if (trackData.samples.length === 0) {
+		return 0;
+	}
+
+	let minTimestamp = Infinity;
+	let maxEndTimestamp = -Infinity;
+
+	for (let i = 0; i < trackData.samples.length; i++) {
+		const sample = trackData.samples[i]!;
+
+		if (sample.timestamp < minTimestamp) {
+			minTimestamp = sample.timestamp;
+		}
+		if (sample.timestamp + sample.duration > maxEndTimestamp) {
+			maxEndTimestamp = sample.timestamp + sample.duration;
+		}
+	}
+
+	if (minTimestamp === Infinity) {
+		return 0;
+	}
+
+	return maxEndTimestamp - minTimestamp;
+};
 
 export class IsobmffBoxWriter {
 	private helper = new Uint8Array(8);

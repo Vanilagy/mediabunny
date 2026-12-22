@@ -28,6 +28,7 @@ import {
 	arrayCount,
 	assert,
 	EventEmitter,
+	InputDisposedError,
 	polyfillSymbolDispose,
 	removeItem,
 } from './misc';
@@ -596,18 +597,5 @@ export class UnsupportedInputFormatError extends Error {
 	constructor(message = 'Input has an unsupported or unrecognizable format.') {
 		super(message);
 		this.name = 'UnsupportedInputFormatError';
-	}
-}
-
-/**
- * Thrown when an operation was prevented because the corresponding {@link Input} has been disposed.
- * @group Input files & tracks
- * @public
- */
-export class InputDisposedError extends Error {
-	/** Creates a new {@link InputDisposedError}. */
-	constructor(message = 'Input has been disposed.') {
-		super(message);
-		this.name = 'InputDisposedError';
 	}
 }

@@ -161,6 +161,7 @@ export {
 	EventEmitter,
 	type EventListenerOptions,
 	type FilePath,
+	InputDisposedError,
 	type MaybePromise,
 } from './misc';
 export {
@@ -242,7 +243,6 @@ export {
 	Input,
 	type InputOptions,
 	type InputEvents,
-	InputDisposedError,
 	UnsupportedInputFormatError,
 } from './input';
 export {

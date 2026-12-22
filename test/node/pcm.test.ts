@@ -5,11 +5,11 @@ import { ALL_FORMATS } from '../../src/input-format.js';
 import { Output } from '../../src/output.js';
 import { BufferTarget } from '../../src/target.js';
 import { WavOutputFormat } from '../../src/output-format.js';
-import { AudioSampleSource, PCM_ENCODER_PACKET_SIZE } from '../../src/media-source.js';
+import { AudioSampleSource } from '../../src/media-source.js';
 import { EncodedPacket } from '../../src/packet.js';
 import { AudioSampleSink } from '../../src/media-sink.js';
 import { AudioSample } from '../../src/sample.js';
-import { PcmAudioCodec } from '../../src/codec.js';
+import { PCM_ENCODER_PACKET_SIZE, PcmAudioCodec } from '../../src/codec.js';
 import { toUint8Array, uint8ArraysAreEqual } from '../../src/misc.js';
 import { fromAlaw, fromUlaw, toAlaw, toUlaw } from '../../src/pcm.js';
 

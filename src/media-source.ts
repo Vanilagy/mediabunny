@@ -21,6 +21,7 @@ import {
 	OPUS_SAMPLE_RATE,
 	parsePcmCodec,
 	PCM_AUDIO_CODECS,
+	PCM_ENCODER_PACKET_SIZE,
 	PcmAudioCodec,
 	SUBTITLE_CODECS,
 	SubtitleCodec,
@@ -2072,8 +2073,6 @@ export class EncodedAudioPacketSource extends AudioSource {
 		return this._connectedTrack!.output._muxer.addEncodedAudioPacket(this._connectedTrack!, packet, meta);
 	}
 }
-
-export const PCM_ENCODER_PACKET_SIZE = 2048; // In frames
 
 class AudioEncoderWrapper {
 	private ensureEncoderPromise: Promise<void> | null = null;

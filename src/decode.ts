@@ -19,11 +19,8 @@ import {
 	VIDEO_CODECS,
 	VideoCodec,
 } from './codec';
-import { customAudioDecoders, customVideoDecoders } from './custom-coder';
+import { canDecodeAudioMemo, canDecodeVideoMemo, customAudioDecoders, customVideoDecoders } from './custom-coder';
 import { isAllowSharedBufferSource, SetOptional, toUint8Array } from './misc';
-
-export const canDecodeVideoMemo = new Map<string, Promise<boolean>>();
-export const canDecodeAudioMemo = new Map<string, Promise<boolean>>();
 
 const validateVideoDecodingConfig = (codec: VideoCodec, options: SetOptional<VideoDecoderConfig, 'codec'>) => {
 	if (!options || typeof options !== 'object') {

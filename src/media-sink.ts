@@ -25,7 +25,6 @@ import {
 	serializeAvcDecoderConfigurationRecord,
 } from './codec-data';
 import { CustomVideoDecoder, customVideoDecoders, CustomAudioDecoder, customAudioDecoders } from './custom-coder';
-import { InputDisposedError } from './input';
 import { InputAudioTrack, InputTrack, InputVideoTrack } from './input-track';
 import {
 	AnyIterable,
@@ -37,6 +36,7 @@ import {
 	createWorker,
 	getInt24,
 	getUint24,
+	InputDisposedError,
 	insertSorted,
 	isAndroid,
 	isChromium,

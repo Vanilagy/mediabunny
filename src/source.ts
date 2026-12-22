@@ -21,14 +21,13 @@ import {
 	normalizeHeaders,
 	polyfillSymbolDispose,
 	promiseWithResolvers,
-	retriedFetch,
 	toDataView,
 	toUint8Array,
 	wait,
 	EventEmitter,
+	InputDisposedError,
 } from './misc';
 import * as nodeAlias from './node';
-import { InputDisposedError } from './input';
 import { Logging } from './logging';
 
 polyfillSymbolDispose();
@@ -709,6 +708,47 @@ const DEFAULT_RETRY_DELAY
 
 		return Math.min(2 ** (previousAttempts - 2), 16);
 	}) satisfies UrlSourceOptions['getRetryDelay'];
+
+const retriedFetch = async (
+	fetchFn: typeof fetch,
+	url: string | URL | Request,
+	requestInit: RequestInit,
+	getRetryDelay: (previousAttempts: number, error: unknown, url: string | URL | Request) => number | null,
+	shouldStop: () => boolean,
+) => {
+	let attempts = 0;
+
+	while (true) {
+		try {
+			return await fetchFn(url, requestInit);
+		} catch (error) {
+			if (shouldStop()) {
+				throw error;
+			}
+
+			attempts++;
+			const retryDelayInSeconds = getRetryDelay(attempts, error, url);
+
+			if (retryDelayInSeconds === null) {
+				throw error;
+			}
+
+			Logging._error('Retrying failed fetch. Error:', error);
+
+			if (!Number.isFinite(retryDelayInSeconds) || retryDelayInSeconds < 0) {
+				throw new TypeError('Retry delay must be a non-negative finite number.');
+			}
+
+			if (retryDelayInSeconds > 0) {
+				await wait(1000 * retryDelayInSeconds);
+			}
+
+			if (shouldStop()) {
+				throw error;
+			}
+		}
+	}
+};
 
 const warnedOrigins = new Set<string>();
 

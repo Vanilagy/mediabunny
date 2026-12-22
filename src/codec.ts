@@ -11,6 +11,7 @@ import { MP3_FRAME_HEADER_SIZE } from '../shared/mp3-misc';
 import {
 	Av1CodecInfo,
 	av1CodecInfoHasColorInfo,
+	AVC_LEVEL_TABLE,
 	AvcDecoderConfigurationRecord,
 	deserializeAvcDecoderConfigurationRecord,
 	deserializeHevcDecoderConfigurationRecord,
@@ -19,6 +20,7 @@ import {
 	parseAvcSps,
 	parseHevcSps,
 	ProresCodecInfo,
+	VP9_LEVEL_TABLE,
 	Vp9CodecInfo,
 } from './codec-data';
 import {
@@ -40,7 +42,6 @@ import {
 	toUint8Array,
 } from './misc';
 import { SubtitleMetadata } from './subtitles';
-import { PCM_ENCODER_PACKET_SIZE } from './media-source';
 
 /**
  * List of known video codecs, ordered by encoding preference.
@@ -138,29 +139,6 @@ export const AUDIO_CODECS_WITH_DELTA_PACKETS: readonly AudioCodec[] = ['truehd']
  */
 export type MediaCodec = VideoCodec | AudioCodec | SubtitleCodec;
 
-// https://en.wikipedia.org/wiki/Advanced_Video_Coding
-export const AVC_LEVEL_TABLE = [
-	{ maxMacroblocks: 99, maxBitrate: 64000, maxDpbMbs: 396, level: 0x0A }, // Level 1
-	{ maxMacroblocks: 396, maxBitrate: 192000, maxDpbMbs: 900, level: 0x0B }, // Level 1.1
-	{ maxMacroblocks: 396, maxBitrate: 384000, maxDpbMbs: 2376, level: 0x0C }, // Level 1.2
-	{ maxMacroblocks: 396, maxBitrate: 768000, maxDpbMbs: 2376, level: 0x0D }, // Level 1.3
-	{ maxMacroblocks: 396, maxBitrate: 2000000, maxDpbMbs: 2376, level: 0x14 }, // Level 2
-	{ maxMacroblocks: 792, maxBitrate: 4000000, maxDpbMbs: 4752, level: 0x15 }, // Level 2.1
-	{ maxMacroblocks: 1620, maxBitrate: 4000000, maxDpbMbs: 8100, level: 0x16 }, // Level 2.2
-	{ maxMacroblocks: 1620, maxBitrate: 10000000, maxDpbMbs: 8100, level: 0x1E }, // Level 3
-	{ maxMacroblocks: 3600, maxBitrate: 14000000, maxDpbMbs: 18000, level: 0x1F }, // Level 3.1
-	{ maxMacroblocks: 5120, maxBitrate: 20000000, maxDpbMbs: 20480, level: 0x20 }, // Level 3.2
-	{ maxMacroblocks: 8192, maxBitrate: 20000000, maxDpbMbs: 32768, level: 0x28 }, // Level 4
-	{ maxMacroblocks: 8192, maxBitrate: 50000000, maxDpbMbs: 32768, level: 0x29 }, // Level 4.1
-	{ maxMacroblocks: 8704, maxBitrate: 50000000, maxDpbMbs: 34816, level: 0x2A }, // Level 4.2
-	{ maxMacroblocks: 22080, maxBitrate: 135000000, maxDpbMbs: 110400, level: 0x32 }, // Level 5
-	{ maxMacroblocks: 36864, maxBitrate: 240000000, maxDpbMbs: 184320, level: 0x33 }, // Level 5.1
-	{ maxMacroblocks: 36864, maxBitrate: 240000000, maxDpbMbs: 184320, level: 0x34 }, // Level 5.2
-	{ maxMacroblocks: 139264, maxBitrate: 240000000, maxDpbMbs: 696320, level: 0x3C }, // Level 6
-	{ maxMacroblocks: 139264, maxBitrate: 480000000, maxDpbMbs: 696320, level: 0x3D }, // Level 6.1
-	{ maxMacroblocks: 139264, maxBitrate: 800000000, maxDpbMbs: 696320, level: 0x3E }, // Level 6.2
-];
-
 // https://en.wikipedia.org/wiki/High_Efficiency_Video_Coding
 const HEVC_LEVEL_TABLE = [
 	{ maxPictureSize: 36864, maxBitrate: 128000, tier: 'L', level: 30 }, // Level 1 (Low Tier)
@@ -184,24 +162,6 @@ const HEVC_LEVEL_TABLE = [
 	{ maxPictureSize: 35651584, maxBitrate: 480000000, tier: 'H', level: 183 }, // Level 6.1 (High Tier)
 	{ maxPictureSize: 35651584, maxBitrate: 240000000, tier: 'L', level: 186 }, // Level 6.2 (Low Tier)
 	{ maxPictureSize: 35651584, maxBitrate: 800000000, tier: 'H', level: 186 }, // Level 6.2 (High Tier)
-];
-
-// https://en.wikipedia.org/wiki/VP9
-export const VP9_LEVEL_TABLE = [
-	{ maxPictureSize: 36864, maxBitrate: 200000, level: 10 }, // Level 1
-	{ maxPictureSize: 73728, maxBitrate: 800000, level: 11 }, // Level 1.1
-	{ maxPictureSize: 122880, maxBitrate: 1800000, level: 20 }, // Level 2
-	{ maxPictureSize: 245760, maxBitrate: 3600000, level: 21 }, // Level 2.1
-	{ maxPictureSize: 552960, maxBitrate: 7200000, level: 30 }, // Level 3
-	{ maxPictureSize: 983040, maxBitrate: 12000000, level: 31 }, // Level 3.1
-	{ maxPictureSize: 2228224, maxBitrate: 18000000, level: 40 }, // Level 4
-	{ maxPictureSize: 2228224, maxBitrate: 30000000, level: 41 }, // Level 4.1
-	{ maxPictureSize: 8912896, maxBitrate: 60000000, level: 50 }, // Level 5
-	{ maxPictureSize: 8912896, maxBitrate: 120000000, level: 51 }, // Level 5.1
-	{ maxPictureSize: 8912896, maxBitrate: 180000000, level: 52 }, // Level 5.2
-	{ maxPictureSize: 35651584, maxBitrate: 180000000, level: 60 }, // Level 6
-	{ maxPictureSize: 35651584, maxBitrate: 240000000, level: 61 }, // Level 6.1
-	{ maxPictureSize: 35651584, maxBitrate: 480000000, level: 62 }, // Level 6.2
 ];
 
 // https://en.wikipedia.org/wiki/AV1
@@ -989,6 +949,8 @@ export const getAudioPreRollDuration = (codec: AudioCodec, decoderConfig: AudioD
 		}
 	}
 };
+
+export const PCM_ENCODER_PACKET_SIZE = 2048; // In frames
 
 /** Returns the shortest packet length, in samples, that encoders commonly produce for the given codec */
 export const getMinimumAudioPacketSize = (codec: AudioCodec, sampleRate: number) => {

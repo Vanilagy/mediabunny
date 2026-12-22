@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { Input, InputDisposedError, UnsupportedInputFormatError } from '../../src/input.js';
+import { Input, UnsupportedInputFormatError } from '../../src/input.js';
 import { ALL_FORMATS, MP4, QTFF } from '../../src/input-format.js';
 import { BufferSource, CustomPathedSource } from '../../src/source.js';
 import { EncodedPacketSink } from '../../src/media-sink.js';
@@ -8,7 +8,7 @@ import { EncodedPacket } from '../../src/packet.js';
 import { Output } from '../../src/output.js';
 import { CmafOutputFormat, HlsOutputFormat, Mp4OutputFormat } from '../../src/output-format.js';
 import { BufferTarget, PathedTarget } from '../../src/target.js';
-import { assert } from '../../src/misc.js';
+import { assert, InputDisposedError } from '../../src/misc.js';
 
 test('Disposing after failed format detection does not emit an unhandled rejection', async () => {
 	const input = new Input({

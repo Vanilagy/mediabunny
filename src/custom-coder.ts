@@ -7,8 +7,6 @@
  */
 
 import { AudioCodec, VideoCodec } from './codec';
-import { canDecodeAudioMemo, canDecodeVideoMemo } from './decode';
-import { canEncodeAudioMemo, canEncodeVideoMemo } from './encode';
 import { Logging } from './logging';
 import { MaybePromise } from './misc';
 import { EncodedPacket } from './packet';
@@ -146,6 +144,12 @@ export const customVideoDecoders: typeof CustomVideoDecoder[] = [];
 export const customAudioDecoders: typeof CustomAudioDecoder[] = [];
 export const customVideoEncoders: typeof CustomVideoEncoder[] = [];
 export const customAudioEncoders: typeof CustomAudioEncoder[] = [];
+
+export const canDecodeVideoMemo = new Map<string, Promise<boolean>>();
+export const canDecodeAudioMemo = new Map<string, Promise<boolean>>();
+
+export const canEncodeVideoMemo = new Map<string, Promise<boolean>>();
+export const canEncodeAudioMemo = new Map<string, Promise<boolean>>();
 
 /**
  * Registers a custom video or audio decoder. Registered decoders will automatically be used for decoding whenever

@@ -6,8 +6,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { InputDisposedError } from './input';
-import { assert, clamp, getUint24, isThenable, MaybePromise, textDecoder, toDataView } from './misc';
+import {
+	assert,
+	clamp,
+	getUint24,
+	InputDisposedError,
+	isThenable,
+	MaybePromise,
+	textDecoder,
+	toDataView,
+} from './misc';
 import { DEFAULT_MAX_READ_POSITION, DEFAULT_MIN_READ_POSITION, Source } from './source';
 
 export class Reader {

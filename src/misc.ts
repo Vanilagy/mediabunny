@@ -7,7 +7,6 @@
  */
 
 import { Bitstream } from '../shared/bitstream';
-import { Logging } from './logging';
 
 export function assert(x: unknown): asserts x {
 	if (!x) {
@@ -892,47 +891,6 @@ export const normalizeHeaders = (headers: HeadersInit): Record<string, string> =
 	return headers;
 };
 
-export const retriedFetch = async (
-	fetchFn: typeof fetch,
-	url: string | URL | Request,
-	requestInit: RequestInit,
-	getRetryDelay: (previousAttempts: number, error: unknown, url: string | URL | Request) => number | null,
-	shouldStop: () => boolean,
-) => {
-	let attempts = 0;
-
-	while (true) {
-		try {
-			return await fetchFn(url, requestInit);
-		} catch (error) {
-			if (shouldStop()) {
-				throw error;
-			}
-
-			attempts++;
-			const retryDelayInSeconds = getRetryDelay(attempts, error, url);
-
-			if (retryDelayInSeconds === null) {
-				throw error;
-			}
-
-			Logging._error('Retrying failed fetch. Error:', error);
-
-			if (!Number.isFinite(retryDelayInSeconds) || retryDelayInSeconds < 0) {
-				throw new TypeError('Retry delay must be a non-negative finite number.');
-			}
-
-			if (retryDelayInSeconds > 0) {
-				await wait(1000 * retryDelayInSeconds);
-			}
-
-			if (shouldStop()) {
-				throw error;
-			}
-		}
-	}
-};
-
 export const computeRationalApproximation = (x: number, maxDenominator: number): Rational => {
 	// Handle negative numbers
 	const sign = x < 0 ? -1 : 1;
@@ -1771,6 +1729,19 @@ export class ConcurrentRunner {
 	/** Waits for all currently running functions to finish. Throws if the runner is errored. */
 	async flush() {
 		await Promise.all(this._queue);
+	}
+}
+
+/**
+ * Thrown when an operation was prevented because the corresponding {@link Input} has been disposed.
+ * @group Input files & tracks
+ * @public
+ */
+export class InputDisposedError extends Error {
+	/** Creates a new {@link InputDisposedError}. */
+	constructor(message = 'Input has been disposed.') {
+		super(message);
+		this.name = 'InputDisposedError';
 	}
 }
 
