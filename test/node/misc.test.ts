@@ -1,7 +1,20 @@
 import { expect, test } from 'vitest';
-import { CallSerializer, EventEmitter, getQueryParameter, parseIsoSuffix, setInt64 } from '../../src/misc.js';
+import {
+	CallSerializer,
+	EventEmitter,
+	floorToDivisor,
+	getQueryParameter,
+	parseIsoSuffix,
+	setInt64,
+} from '../../src/misc.js';
 import { Bitstream } from '../../shared/bitstream.js';
 import { EncodedPacket } from '../../src/packet.js';
+
+test('floorToDivisor keeps timestamps on frame boundaries', () => {
+	// (245 / 30) * 30 is 244.99999999999997.
+	expect(floorToDivisor(245 / 30, 30)).toBe(245 / 30);
+	expect(floorToDivisor(245 / 30 - 1e-6, 30)).toBe(244 / 30);
+});
 
 test('setInt64 big-endian', () => {
 	for (const value of [1, -1, 2 ** 32 + 5, -(2 ** 40) - 3, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER]) {
