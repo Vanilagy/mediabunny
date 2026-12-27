@@ -194,6 +194,30 @@ describe('Video', async () => {
 		await encoder.close();
 	});
 
+	test.each([
+		['avc', 'libx264'],
+		['hevc', 'libx265'],
+	] as const)('Software %s encoder is %s, regardless of FFmpeg\'s default', async (codec, expected) => {
+		// FFmpeg's default can be a hardware encoder, like h264_rkmpp on arm64 Linux
+		vi.spyOn(NodeAv.Codec, 'findEncoder').mockReturnValue(null);
+
+		const encoder = new NodeAvVideoEncoder();
+		// @ts-expect-error Readonly
+		encoder.codec = codec;
+		// @ts-expect-error Readonly
+		encoder.config = {
+			codec: buildVideoCodecString(codec, 1280, 720, 1e6, false),
+			width: 1280,
+			height: 720,
+			hardwareAcceleration: 'prefer-software',
+		} satisfies VideoEncoderConfig;
+
+		await encoder.init();
+		expect(encoder.avCodec.name).toBe(expected);
+
+		await encoder.close();
+	});
+
 	test('Forced key frame encode', async () => {
 		const encoder = new NodeAvVideoEncoder();
 		// @ts-expect-error Readonly
