@@ -73,6 +73,7 @@ class MjpegDecoder extends CustomVideoDecoder {
 }
 
 type BitrateState = {
+	previousTimestamp?: number;
 	quality?: number;
 	actualBytes: number;
 	targetBytes: number;
@@ -149,6 +150,9 @@ class MjpegEncoder extends CustomVideoEncoder {
 	}
 
 	private async encodeFrame(videoSample: VideoSample, options: VideoEncoderEncodeOptions): Promise<Blob> {
+		const previousTimestamp = this.bitrateState.previousTimestamp;
+		this.bitrateState.previousTimestamp = videoSample.timestamp;
+
 		const quantizer = options.mjpeg?.quantizer ?? null;
 		if (quantizer !== null) {
 			return this.encodeAtQuality(1 - quantizer / 100);
@@ -158,7 +162,10 @@ class MjpegEncoder extends CustomVideoEncoder {
 			return this.encodeAtQuality(1);
 		}
 		// Estimate missing durations for rate control only, leaving packet timing unchanged.
-		const duration = videoSample.duration || 1 / (this.config.framerate || 30);
+		const delta = previousTimestamp === undefined ? 0 : videoSample.timestamp - previousTimestamp;
+		const duration = videoSample.duration || (this.config.framerate
+			? 1 / this.config.framerate
+			: delta > 0 ? delta : 1 / 30);
 		const targetSizeBytes = (this.config.bitrate * duration) / 8;
 		const errorRepaymentFrames = 30;
 		const accumulatedErrorBytes = this.bitrateState.targetBytes - this.bitrateState.actualBytes;
