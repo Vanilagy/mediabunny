@@ -73,7 +73,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 
 	static override supports(codec: VideoCodec, config: VideoEncoderConfig): boolean {
 		if (config.bitrateMode === 'quantizer') {
-			return codec === 'avc' || codec === 'hevc' || codec === 'vp9' || codec === 'av1';
+			return codec === 'avc' || codec === 'hevc' || codec === 'vp9' || codec === 'av1' || codec === 'mjpeg';
 		}
 
 		return (
@@ -254,6 +254,9 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 				// quantizer of 0 means elsewhere, and a mid-stream quantizer change would swap profiles under the
 				// decoder.
 				mapped = Math.max(this.quantizer, 1);
+			} else if (this.avCodec.name === 'mjpeg') {
+				// Map Mediabunny's 0-100 quantizer to FFmpeg's MJPEG qscale (2-31).
+				mapped = Math.round(2 + 29 * this.quantizer / 100);
 			} else {
 				// Everything else lines up with Mediabunny directly
 				mapped = this.quantizer;
@@ -272,7 +275,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			} else if (this.avCodec.name?.endsWith('_nvenc')) {
 				codecContext.setOption('rc', 'constqp');
 				codecContext.setOption('qp', String(mapped));
-			} else {
+			} else if (this.avCodec.name !== 'mjpeg') {
 				throw new Error(`Encoder '${this.avCodec.name}' cannot be used for quantizer-based encoding.`);
 			}
 
@@ -350,6 +353,8 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 				quantizer = options.hevc?.quantizer;
 			} else if (this.codec === 'vp9') {
 				quantizer = options.vp9?.quantizer;
+			} else if (this.codec === 'mjpeg') {
+				quantizer = options.mjpeg?.quantizer;
 			} else {
 				quantizer = options.av1?.quantizer;
 			}

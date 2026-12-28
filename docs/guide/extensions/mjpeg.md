@@ -1,10 +1,10 @@
 ---
-description: The @mediabunny/mjpeg extension provides an mjpeg encoding and encoding for browsers.
+description: The @mediabunny/mjpeg extension provides an MJPEG decoder and encoder for the browser.
 ---
 
 # @mediabunny/mjpeg
 
-Browsers don't support mjpeg in their WebCodecs implementations. This extension package provides a decoder and encoder for use with Mediabunny, allowing you to decode mjpeg in the browser. It is implemented using Mediabunny's [custom coder API](https://mediabunny.dev/guide/supported-formats-and-codecs#custom-coders) and the canvas API.
+WebCodecs don't support mjpeg. This extension uses Mediabunny's [custom coder API](../supported-formats-and-codecs#custom-coders) to decode and encode Motion JPEG (MJPEG) in the browser.
 
 <a class="!no-underline inline-flex items-center gap-1.5" :no-icon="true" href="https://github.com/Vanilagy/mediabunny/blob/main/packages/mjpeg/README.md">
 	GitHub page
@@ -37,15 +37,19 @@ registerMjpegDecoder();
 registerMjpegEncoder();
 ```
 
-This library uses the built in canvas capability to export canvas as a jpeg.
+Mediabunny automatically uses the registered decoder and encoder for MJPEG.
 
 ### Quality
 
-The encoder respects quality settings.
+Set a quantizer from 0 to 100. Lower values produce higher quality.
 
-You can set an explicit quality value from 0 to 100. It will map inversely to the canvas quality export.
-Set `new Quality({ quantizer: 25 })` in your video encoding options .
+```ts
+import { Quality, VideoSampleSource } from 'mediabunny';
 
-For bitrate control, use `new Quality({ bitrate: 1_000_000 })`. The encoder uses a simple implementation for bitrate control. `bitrateMode` will not make a difference.
+const source = new VideoSampleSource({
+	codec: 'mjpeg',
+	quality: new Quality({ quantizer: 25 }),
+});
+```
 
-An explicit quantizer takes priority over bitrate control.
+To target an average bitrate, use `new Quality({ bitrate: 1_000_000 })` instead. The encoder ignores `bitrateMode`. An explicit quantizer takes precedence over the bitrate.

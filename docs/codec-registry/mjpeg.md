@@ -1,5 +1,5 @@
 ---
-description: mjpeg definitions.
+description: Motion JPEG (MJPEG) video codec definition, including the codec string and packet data format.
 ---
 
 <script setup>
@@ -12,25 +12,21 @@ import { VPBadge } from 'vitepress/theme'
 
 ## Description
 
-There's no official specification for this video codec. But it's generally known
-that each frame is a jpeg image.
+Motion JPEG (MJPEG) encodes each video frame as a separate JPEG image.
 
 ## Codec ID
 
 ```ts
-"mjpeg";
+'mjpeg'
 ```
 
 ## `EncodedPacket` data
 
-Each packet data should be a jpeg image as defined in
-[ITU-T81](https://www.w3.org/Graphics/JPEG/itu-t81.pdf)
-
-[Quicktime mjpeg specification](https://developer.apple.com/documentation/quicktime-file-format/video_sample_data#Motion-JPEG)
+The packet's data must be a JPEG image as defined in [ITU-T T.81](https://www.w3.org/Graphics/JPEG/itu-t81.pdf).
 
 ## `EncodedPacket` type
 
-Since Mjpeg is intra-frame-only, every packet is a key frame and its type is
+Since MJPEG is intra-frame-only, every packet is a key frame and its type is
 therefore always `'key'`.
 
 ## `VideoDecoderConfig` codec string
@@ -40,3 +36,8 @@ The codec string must be `'jpeg'`.
 ## `VideoDecoderConfig` description
 
 `description` is not used for this codec.
+
+## Quantizer range
+
+MJPEG supports quantizer values in the range [0, 100].
+Lower is worse and 100 is the best.
