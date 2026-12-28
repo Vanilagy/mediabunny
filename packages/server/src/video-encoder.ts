@@ -324,8 +324,9 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			range = NodeAv.AVCOL_RANGE_JPEG;
 		}
 
-		// Standard JPEG requires full-range YUV, even when the input uses limited range.
+		// JPEG decoders assume full-range BT.601 even when the container signals a different matrix.
 		if (this.codec === 'mjpeg') {
+			matrix = NodeAv.AVCOL_SPC_SMPTE170M;
 			range = NodeAv.AVCOL_RANGE_JPEG;
 		}
 
@@ -402,7 +403,8 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			= this.codecContext.pixelFormat !== this.frame.format
 				|| this.codecContext.width !== this.frame.width
 				|| this.codecContext.height !== this.frame.height
-				|| this.codecContext.colorRange !== this.frame.colorRange;
+				|| this.codecContext.colorRange !== this.frame.colorRange
+				|| (this.codec === 'mjpeg' && this.codecContext.colorSpace !== this.frame.colorSpace);
 
 		if (requiresScaler) {
 			if (!this.scaler) {

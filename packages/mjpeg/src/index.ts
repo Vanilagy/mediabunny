@@ -109,7 +109,7 @@ class MjpegEncoder extends CustomVideoEncoder {
 	private encodeAtQuality(videoSample: VideoSample, quality: number): Promise<Blob> {
 		assert(this.context && this.canvas);
 		this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
-		videoSample.draw(this.context, 0, 0, this.config.width, this.config.height);
+		videoSample.drawWithFit(this.context, { fit: 'fill', rotation: 0, flip: false });
 		return this.canvas.convertToBlob({ type: 'image/jpeg', quality });
 	}
 
@@ -159,12 +159,12 @@ class MjpegEncoder extends CustomVideoEncoder {
 		if (this.config.bitrate === undefined) {
 			return this.encodeAtQuality(videoSample, 1);
 		}
-		const targetSizeBytes = (this.config.bitrate * videoSample.duration) / 8;
+		// Estimate missing durations for rate control only, leaving packet timing unchanged.
+		const duration = videoSample.duration || 1 / (this.config.framerate || 30);
+		const targetSizeBytes = (this.config.bitrate * duration) / 8;
 		const errorRepaymentFrames = 30;
 		const accumulatedErrorBytes = this.bitrateState.targetBytes - this.bitrateState.actualBytes;
-		const frameErrorRatio = targetSizeBytes !== 0
-			? clamp(accumulatedErrorBytes / (errorRepaymentFrames * targetSizeBytes), -1, 1)
-			: 0;
+		const frameErrorRatio = clamp(accumulatedErrorBytes / (errorRepaymentFrames * targetSizeBytes), -1, 1);
 
 		let quality = this.bitrateState.quality;
 		let imageBlob: Blob;
