@@ -704,6 +704,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 					colorSpace: null,
 					avcType: null,
 					avcCodecInfo: null,
+					hevcType: null,
 					hevcCodecInfo: null,
 					vp9CodecInfo: null,
 					av1CodecInfo: null,
