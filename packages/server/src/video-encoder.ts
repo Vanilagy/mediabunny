@@ -64,7 +64,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 
 	// Bookkeeping to restore the original timing information
 	preciseTimings: {
-		pts: number;
+		microsecondTimestamp: number;
 		timestamp: number;
 		duration: number;
 		timestampIsValid: boolean;
@@ -127,7 +127,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 		this.avCodec = codec;
 	}
 
-	async createCodecContext(mjpegFrameRate?: number) {
+	async createCodecContext() {
 		assert(this.codecContext === null);
 
 		const codecContext = new NodeAv.CodecContext();
@@ -181,12 +181,6 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 						._toVideoBitrate(this.codec, this.config.width, this.config.height),
 				);
 		codecContext.sampleAspectRatio = new NodeAv.Rational(pixelAspectRatio.num, pixelAspectRatio.den);
-
-		if (mjpegFrameRate !== undefined) {
-			codecContext.framerate = new NodeAv.Rational(Math.max(1, Math.round(mjpegFrameRate * 1000)), 1000);
-			codecContext.timeBase = codecContext.framerate.inv();
-			codecContext.setOption('bt', '200000'); // Limit bitrate overshoot on short clips
-		}
 
 		if (this.config.bitrateMode === 'constant') {
 			codecContext.rcMinRate = codecContext.bitRate;
@@ -406,12 +400,9 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			this.lastBuffer = await copyVideoSampleToAvFrame(videoSample, this.frame, this.lastBuffer);
 		}
 
-		// FFmpeg's MJPEG rate control counts PTS ticks as frames. preciseTimings restores the original timing.
-		const useFramePts = this.avCodec.name === 'mjpeg' && this.config.bitrateMode !== 'quantizer';
 		if (this.codecContext === null) {
-			await this.createCodecContext(useFramePts
-				? this.config.framerate ?? (videoSample.duration ? 1 / videoSample.duration : 30)
-				: undefined);
+			// We create it after the frame was initializied since info about the frame is needed for context init
+			await this.createCodecContext();
 		}
 		assert(this.codecContext);
 
@@ -459,10 +450,9 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			frameToEncode = this.dstFrame;
 		}
 
-		const pts = useFramePts ? this.codecContext.frameNumber : videoSample.microsecondTimestamp;
-		frameToEncode.pts = BigInt(pts);
-		frameToEncode.duration = useFramePts ? 1n : BigInt(videoSample.microsecondDuration);
-		frameToEncode.timeBase = this.codecContext.timeBase;
+		frameToEncode.pts = BigInt(videoSample.microsecondTimestamp);
+		frameToEncode.duration = BigInt(videoSample.microsecondDuration);
+		frameToEncode.timeBase = new NodeAv.Rational(1, 1e6);
 
 		// Let's just set both for good measure
 		frameToEncode.pictType = options?.keyFrame
@@ -474,13 +464,13 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 
 		const preciseTimingIndex = binarySearchLessOrEqual(
 			this.preciseTimings,
-			pts,
-			x => x.pts,
+			videoSample.microsecondTimestamp,
+			x => x.microsecondTimestamp,
 		);
 		const existingEntry = preciseTimingIndex !== -1
 			? this.preciseTimings[preciseTimingIndex]
 			: null;
-		if (existingEntry && existingEntry.pts === pts) {
+		if (existingEntry && existingEntry.microsecondTimestamp === videoSample.microsecondTimestamp) {
 			if (existingEntry.timestamp !== videoSample.timestamp) {
 				// Mapping isn't unique, can't use the timestamp
 				existingEntry.timestampIsValid = false;
@@ -491,7 +481,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			}
 		} else {
 			this.preciseTimings.splice(preciseTimingIndex + 1, 0, {
-				pts,
+				microsecondTimestamp: videoSample.microsecondTimestamp,
 				timestamp: videoSample.timestamp,
 				duration: videoSample.duration,
 				timestampIsValid: true,
@@ -533,7 +523,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 		const preciseTimingIndex = binarySearchLessOrEqual(
 			this.preciseTimings,
 			Number(this.packet.pts),
-			x => x.pts,
+			x => x.microsecondTimestamp,
 		);
 		const entry = preciseTimingIndex !== -1
 			? this.preciseTimings[preciseTimingIndex]
@@ -541,7 +531,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 
 		// If there's a relevant timing entry, refine the packet's timing data to get better accuracy than
 		// microseconds
-		if (entry && entry.pts === Number(this.packet.pts)) {
+		if (entry && entry.microsecondTimestamp === Number(this.packet.pts)) {
 			if (entry.timestampIsValid) {
 				timestamp = entry.timestamp;
 			}
