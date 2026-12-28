@@ -50,7 +50,7 @@ export type MetadataTags = {
 	beatsPerMinute?: number;
 	/** Genre or category describing the media's style or content (e.g. Metal, Horror, etc.) */
 	genre?: string;
-	/** Release, recording or creation date of the media. */
+	/** Release, recording or creation date of the media. Typically in UTC. */
 	date?: Date;
 	/** Full text lyrics or transcript associated with the media. */
 	lyrics?: string;
@@ -75,6 +75,7 @@ export type MetadataTags = {
 	 * - MP4/QuickTime: By default, the keys refer to the names of the individual atoms in the `'ilst'` atom inside the
 	 * `'meta'` atom, and the values are derived from the content of the `'data'` atom inside them. When a `'keys'` atom
 	 * is also used, then the keys reflect the keys specified there (such as `'com.apple.quicktime.version'`).
+	 * Freeform `'----'` atoms use the content of their `'name'` atom as the key.
 	 * Additionally, any atoms within the `'udta'` atom are dumped into here, however with unknown internal format
 	 * (`Uint8Array`).
 	 * - WebM/Matroska: `SimpleTag` elements whose target is 50 (MOVIE), either containing string or `Uint8Array`
@@ -250,6 +251,12 @@ export const validateMetadataTags = (tags: MetadataTags) => {
 			}
 			if (!['coverFront', 'coverBack', 'unknown'].includes(image.kind)) {
 				throw new TypeError('Each image.kind must be \'coverFront\', \'coverBack\', or \'unknown\'.');
+			}
+			if (image.name !== undefined && typeof image.name !== 'string') {
+				throw new TypeError('Each image.name, when provided, must be a string.');
+			}
+			if (image.description !== undefined && typeof image.description !== 'string') {
+				throw new TypeError('Each image.description, when provided, must be a string.');
 			}
 		}
 	}

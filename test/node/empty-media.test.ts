@@ -17,9 +17,12 @@ import {
 } from '../../src/output-format.js';
 import { EncodedPacket } from '../../src/packet.js';
 import { Bitstream } from '../../shared/bitstream.js';
-import { BufferSource } from '../../src/source.js';
+import { BufferSource, FilePathSource } from '../../src/source.js';
 import { BufferTarget, PathedTarget } from '../../src/target.js';
 import { InputAudioTrack, InputVideoTrack } from '../../src/input-track.js';
+import { Conversion } from '../../src/conversion.js';
+import { assert } from '../../src/misc.js';
+import { PAT_PID, PMT_PID } from '../../src/mpeg-ts/mpeg-ts-muxer.js';
 
 type EmptyMediaVariant =
 	| { type: 'mp4'; fastStart: false | 'in-memory' | 'reserve' | 'fragmented' }
@@ -708,4 +711,242 @@ const createFormat = (variant: EmptyMediaVariant) => {
 	} else {
 		return new MkvOutputFormat();
 	}
+};
+
+test('Packet stats of a lone zero-duration packet', async () => {
+	using input = new Input({
+		source: new FilePathSource('./test/public/tags-after-clusters.webm'),
+		formats: ALL_FORMATS,
+	});
+
+	const videoTrack = await input.getPrimaryVideoTrack();
+	assert(videoTrack);
+
+	expect(await videoTrack.computeDuration()).toBe(await videoTrack.getFirstTimestamp());
+	expect(await videoTrack.computePacketStats()).toEqual({
+		packetCount: 1,
+		averagePacketRate: Infinity,
+		averageBitrate: Infinity,
+	});
+});
+
+test('Packet stats beginning with a zero-duration packet', async () => {
+	const output = new Output({
+		format: new Mp4OutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new EncodedVideoPacketSource('vp8');
+	output.addVideoTrack(videoSource);
+	await output.start();
+
+	const meta = {
+		decoderConfig: {
+			codec: 'vp8',
+			codedWidth: 16,
+			codedHeight: 16,
+		},
+	};
+	await videoSource.add(new EncodedPacket(new Uint8Array(8), 'key', 0, 0), meta);
+	await videoSource.add(new EncodedPacket(new Uint8Array(8), 'key', 0, 0.5), meta);
+	await videoSource.add(new EncodedPacket(new Uint8Array(8), 'key', 0.5, 0.5), meta);
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const videoTrack = await input.getPrimaryVideoTrack();
+	assert(videoTrack);
+
+	// The first packet alone spans no time, so the stats must look further than asked to get a finite rate
+	expect(await videoTrack.computePacketStats(1)).toEqual({
+		packetCount: 2,
+		averagePacketRate: 4,
+		averageBitrate: 256,
+	});
+});
+
+test('Reserved MP4 conversion of a lone zero-duration packet', async () => {
+	using input = new Input({
+		source: new FilePathSource('./test/public/tags-after-clusters.webm'),
+		formats: ALL_FORMATS,
+	});
+	const output = new Output({
+		format: new Mp4OutputFormat({ fastStart: 'reserve' }),
+		target: new BufferTarget(),
+	});
+
+	const conversion = await Conversion.init({
+		input,
+		output,
+	});
+	expect(conversion.isValid).toBe(true);
+	await conversion.execute();
+
+	const buffer = output.target.buffer;
+	assert(buffer);
+
+	using outputInput = new Input({
+		source: new BufferSource(buffer),
+		formats: ALL_FORMATS,
+	});
+	const videoTrack = await outputInput.getPrimaryVideoTrack();
+	assert(videoTrack);
+
+	expect((await videoTrack.computePacketStats()).packetCount).toBe(1);
+});
+
+test('Duration next to an empty track', async () => {
+	const output = new Output({
+		format: new Mp4OutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new EncodedVideoPacketSource('vp8');
+	output.addVideoTrack(videoSource);
+	output.addAudioTrack(new EncodedAudioPacketSource('opus'), {
+		decoderConfig: {
+			codec: 'opus',
+			sampleRate: 48000,
+			numberOfChannels: 2,
+		},
+	});
+	await output.start();
+
+	// The video lies entirely before zero
+	for (const timestamp of [-2, -1.5]) {
+		await videoSource.add(new EncodedPacket(new Uint8Array(8), 'key', timestamp, 0.5), {
+			decoderConfig: {
+				codec: 'vp8',
+				codedWidth: 16,
+				codedHeight: 16,
+			},
+		});
+	}
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+	const audioTrack = await input.getPrimaryAudioTrack();
+	assert(audioTrack);
+
+	// The empty track has no end, so it mustn't count as ending at zero
+	expect(await audioTrack.computeDurationOrNull()).toBeNull();
+	expect(await input.computeDuration()).toBe(-1);
+});
+
+test('Missing track index, MP4', async () => {
+	const output = new Output({
+		format: new Mp4OutputFormat({ fastStart: false }),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new EncodedVideoPacketSource('vp8');
+	output.addVideoTrack(videoSource);
+	await output.start();
+	await videoSource.add(new EncodedPacket(new Uint8Array(8), 'key', 0, 0.5), {
+		decoderConfig: {
+			codec: 'vp8',
+			codedWidth: 16,
+			codedHeight: 16,
+		},
+	});
+	await output.finalize();
+
+	// Cut off the moov box at the end
+	const bytes = new Uint8Array(output.target.buffer!);
+	const moovStart = Buffer.from(bytes).indexOf('moov') - 4;
+
+	using input = new Input({
+		source: new BufferSource(bytes.subarray(0, moovStart)),
+		formats: ALL_FORMATS,
+	});
+
+	await expect(input.getTracks()).rejects.toThrow('No "moov" box found');
+});
+
+test('Missing track index, Matroska', async () => {
+	const output = new Output({
+		format: new MkvOutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const videoSource = new EncodedVideoPacketSource('vp8');
+	output.addVideoTrack(videoSource);
+	await output.start();
+	await videoSource.add(new EncodedPacket(new Uint8Array(8), 'key', 0, 0.5), {
+		decoderConfig: {
+			codec: 'vp8',
+			codedWidth: 16,
+			codedHeight: 16,
+		},
+	});
+	await output.finalize();
+
+	// Keep only the EBML header
+	const bytes = new Uint8Array(output.target.buffer!);
+	const segmentStart = Buffer.from(bytes).indexOf(Buffer.from([0x18, 0x53, 0x80, 0x67]));
+
+	using input = new Input({
+		source: new BufferSource(bytes.subarray(0, segmentStart)),
+		formats: ALL_FORMATS,
+	});
+
+	await expect(input.getTracks()).rejects.toThrow('No Segment element found');
+});
+
+test('Missing track index, MPEG-TS', async () => {
+	await testMpegTsWithoutPids([PAT_PID, PMT_PID], 'No Program Association Table found');
+});
+
+test('Missing track index, MPEG-TS with Program Association Table', async () => {
+	await testMpegTsWithoutPids([PMT_PID], 'No Program Map Table found');
+});
+
+const testMpegTsWithoutPids = async (droppedPids: number[], expectedError: string) => {
+	const output = new Output({
+		format: new MpegTsOutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const audioSource = new EncodedAudioPacketSource('mp3');
+	output.addAudioTrack(audioSource);
+	await output.start();
+
+	const frame = new Uint8Array(576);
+	frame.set([0xff, 0xfb, 0x98, 0xc0]);
+	for (let i = 0; i < 10; i++) {
+		await audioSource.add(new EncodedPacket(frame, 'key', 0.036 * i, 0.036), {
+			decoderConfig: {
+				codec: 'mp3',
+				sampleRate: 32000,
+				numberOfChannels: 1,
+			},
+		});
+	}
+	await output.finalize();
+
+	const bytes = new Uint8Array(output.target.buffer!);
+	const packets: Uint8Array[] = [];
+	for (let i = 0; i + 188 <= bytes.length; i += 188) {
+		const pid = ((bytes[i + 1]! & 0x1f) << 8) | bytes[i + 2]!;
+		if (!droppedPids.includes(pid)) {
+			packets.push(bytes.subarray(i, i + 188));
+		}
+	}
+
+	const remainingBytes = new Uint8Array(188 * packets.length);
+	for (let i = 0; i < packets.length; i++) {
+		remainingBytes.set(packets[i]!, 188 * i);
+	}
+
+	using input = new Input({
+		source: new BufferSource(remainingBytes),
+		formats: ALL_FORMATS,
+	});
+
+	await expect(input.getTracks()).rejects.toThrow(expectedError);
 };

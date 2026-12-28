@@ -1,6 +1,5 @@
-/// <reference types="@vitest/browser/providers/webdriverio" />
-
 import { defineConfig } from 'vitest/config';
+import { webdriverio } from '@vitest/browser-webdriverio';
 import path from 'node:path';
 
 export default defineConfig({
@@ -8,6 +7,8 @@ export default defineConfig({
 		alias: {
 			'mediabunny': path.resolve(__dirname, './src/index.ts'),
 			'@mediabunny/ac3': path.resolve(__dirname, './packages/ac3/dist/bundles/mediabunny-ac3.mjs'),
+			'@mediabunny/dts': path.resolve(__dirname, './packages/dts/dist/bundles/mediabunny-dts.mjs'),
+			'@mediabunny/truehd': path.resolve(__dirname, './packages/truehd/dist/bundles/mediabunny-truehd.mjs'),
 			'@mediabunny/aac-encoder':
 				path.resolve(__dirname, './packages/aac-encoder/dist/bundles/mediabunny-aac-encoder.mjs'),
 			'@mediabunny/flac-encoder':
@@ -23,6 +24,7 @@ export default defineConfig({
 		},
 	},
 	test: {
+		restoreMocks: true,
 		projects: [
 			{
 				extends: true,
@@ -31,6 +33,8 @@ export default defineConfig({
 					root: 'test',
 					include: ['node/**/*.test.ts'],
 					environment: 'node',
+					// Run after the browser tests instead of alongside them so the two don't fight over CPU
+					sequence: { groupOrder: 1 },
 				},
 			},
 			{
@@ -41,9 +45,7 @@ export default defineConfig({
 					include: ['browser/**/*.test.ts'],
 					browser: {
 						enabled: true,
-						provider: 'webdriverio',
-						instances: [{
-							browser: 'chrome',
+						provider: webdriverio({
 							capabilities: {
 								// macOS periodically purges files (but not folders) from the default os.tmpdir() cache,
 								// leaving a gutted install that bricks the chromedriver setup - so keep the cache
@@ -51,8 +53,12 @@ export default defineConfig({
 								'wdio:chromedriverOptions': {
 									cacheDir: path.resolve(__dirname, 'node_modules/.cache/webdriver'),
 								},
+								'goog:chromeOptions': {
+									args: ['--autoplay-policy=no-user-gesture-required'],
+								},
 							},
-						}],
+						}),
+						instances: [{ browser: 'chrome' }],
 						headless: false, // A bunch of features need the head
 						screenshotFailures: false,
 					},

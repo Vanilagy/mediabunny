@@ -31,13 +31,19 @@ import { Bitstream } from '../../shared/bitstream';
 const FLAC_HEADER = /* #__PURE__ */ new Uint8Array([0x66, 0x4c, 0x61, 0x43]); // 'fLaC'
 const STREAMINFO_SIZE = 38;
 const STREAMINFO_BLOCK_SIZE = 34;
+const MAX_METADATA_BLOCK_SIZE = 2 ** 24 - 1;
 
 export class FlacMuxer extends Muxer {
 	private writer!: Writer;
 	private metadataWritten = false;
 
-	private blockSizes: number[] = [];
-	private frameSizes: number[] = [];
+	private frameCount = 0;
+	private minimumBlockSize = Infinity; // Excluding the last block
+	private maximumBlockSize = 0;
+	private lastBlockSize: number | null = null;
+	private minimumFrameSize = Infinity;
+	private maximumFrameSize = 0;
+	private totalSamples = 0;
 
 	private sampleRate: number | null = null;
 	private channels: number | null = null;
@@ -54,19 +60,21 @@ export class FlacMuxer extends Muxer {
 	async start() {
 		const release = await this.mutex.acquire();
 
-		this.writer = await this.output._getRootWriter(!!this.format._options.appendOnly);
-		this.writer.write(FLAC_HEADER);
+		try {
+			this.writer = await this.output._getRootWriter(!!this.format._options.appendOnly);
+			this.writer.write(FLAC_HEADER);
 
-		// If the track already tells us what the stream looks like, we can pin the stream info down right now
-		const track = this.output.tracks[0];
-		assert(track?.isAudioTrack());
+			// If the track already tells us what the stream looks like, we can pin the stream info down right now
+			const track = this.output.tracks[0];
+			assert(track?.isAudioTrack());
 
-		if (track.metadata.decoderConfig) {
-			validateAudioChunkMetadata({ decoderConfig: track.metadata.decoderConfig }, track.source._codec);
-			this.applyDecoderConfig(track.metadata.decoderConfig);
+			if (track.metadata.decoderConfig) {
+				validateAudioChunkMetadata({ decoderConfig: track.metadata.decoderConfig }, track.source._codec);
+				this.applyDecoderConfig(track.metadata.decoderConfig);
+			}
+		} finally {
+			release();
 		}
-
-		release();
 	}
 
 	applyDecoderConfig(decoderConfig: AudioDecoderConfig) {
@@ -145,17 +153,8 @@ export class FlacMuxer extends Muxer {
 		contentBitstream.writeBits(20, sampleRate);
 		contentBitstream.writeBits(3, channels - 1);
 		contentBitstream.writeBits(5, bitsPerSample - 1);
-
-		// Bitstream operations are only safe until 32bit, breaks when using 36 bits
-		// Splitting up into writing 4 0 bits and then 32 bits is safe
-		// This is safe for audio up to (2 ** 32 / 44100 / 3600) -> 27 hours
-		// Not implementing support for more than 32 bits now
-		if (totalSamples >= 2 ** 32) {
-			throw new Error('This muxer only supports writing up to 2 ** 32 samples');
-		}
-
-		contentBitstream.writeBits(4, 0);
-		contentBitstream.writeBits(32, totalSamples);
+		// 0 means unknown, which is also what libFLAC writes when the count doesn't fit
+		contentBitstream.writeBits(36, totalSamples < 2 ** 36 ? totalSamples : 0);
 		this.writer.write(contentBitstream.bytes);
 		// The MD5 hash is calculated from decoded audio data, but we do not have access
 		// to it here. We are allowed to set 0:
@@ -178,11 +177,20 @@ export class FlacMuxer extends Muxer {
 		// 4 bytes: picture data length
 		// z bytes: picture data
 		// Total: 20 + x + y + z
+		const mimeTypeBytes = textEncoder.encode(picture.mimeType);
+		const descriptionBytes = textEncoder.encode(picture.description ?? '');
 		const headerSize
 			= 32
-				+ picture.mimeType.length
-				+ (picture.description?.length ?? 0)
+				+ mimeTypeBytes.length
+				+ descriptionBytes.length
 				+ picture.data.length;
+
+		if (headerSize > MAX_METADATA_BLOCK_SIZE) {
+			throw new Error(
+				`Picture is too big for FLAC: its metadata block would take ${headerSize} bytes, but FLAC metadata`
+				+ ` blocks can take at most ${MAX_METADATA_BLOCK_SIZE} bytes.`,
+			);
+		}
 
 		const header = new Uint8Array(headerSize);
 
@@ -193,14 +201,14 @@ export class FlacMuxer extends Muxer {
 			picture.kind === 'coverFront' ? 3 : picture.kind === 'coverBack' ? 4 : 0,
 		);
 		offset += 4;
-		dataView.setUint32(offset, picture.mimeType.length);
+		dataView.setUint32(offset, mimeTypeBytes.length);
 		offset += 4;
-		header.set(textEncoder.encode(picture.mimeType), 8);
-		offset += picture.mimeType.length;
-		dataView.setUint32(offset, picture.description?.length ?? 0);
+		header.set(mimeTypeBytes, offset);
+		offset += mimeTypeBytes.length;
+		dataView.setUint32(offset, descriptionBytes.length);
 		offset += 4;
-		header.set(textEncoder.encode(picture.description ?? ''), offset);
-		offset += picture.description?.length ?? 0;
+		header.set(descriptionBytes, offset);
+		offset += descriptionBytes.length;
 		offset += 4 + 4 + 4 + 4; // setting width, height, color depth, number of indexed colors to 0
 		dataView.setUint32(offset, picture.data.length);
 		offset += 4;
@@ -235,6 +243,13 @@ export class FlacMuxer extends Muxer {
 			this.output._metadataTags,
 			false,
 		);
+
+		if (vorbisComment.length > MAX_METADATA_BLOCK_SIZE) {
+			throw new Error(
+				`Metadata tags are too big for FLAC: their Vorbis comment block would take ${vorbisComment.length}`
+				+ ` bytes, but FLAC metadata blocks can take at most ${MAX_METADATA_BLOCK_SIZE} bytes.`,
+			);
+		}
 
 		const headerBitstream = new Bitstream(new Uint8Array(4));
 		headerBitstream.writeBits(1, 1); // Last metadata block -> true
@@ -295,8 +310,18 @@ export class FlacMuxer extends Muxer {
 			const blockSize = readBlockSize(slice, blockSizeOrUncommon);
 
 			if (!this.format._options.appendOnly) {
-				this.blockSizes.push(blockSize);
-				this.frameSizes.push(packet.data.length);
+				// The minimum excludes the last block, so a block only counts toward it once the next one comes in
+				// https://www.rfc-editor.org/rfc/rfc9639.html#name-streaminfo
+				if (this.lastBlockSize !== null) {
+					this.minimumBlockSize = Math.min(this.minimumBlockSize, this.lastBlockSize);
+				}
+
+				this.frameCount++;
+				this.maximumBlockSize = Math.max(this.maximumBlockSize, blockSize);
+				this.lastBlockSize = blockSize;
+				this.minimumFrameSize = Math.min(this.minimumFrameSize, packet.data.length);
+				this.maximumFrameSize = Math.max(this.maximumFrameSize, packet.data.length);
+				this.totalSamples += blockSize;
 			}
 
 			const startPos = this.writer.getPos();
@@ -332,34 +357,23 @@ export class FlacMuxer extends Muxer {
 		}
 
 		if (!this.format._options.appendOnly) {
-			let minimumBlockSize = Infinity;
-			let maximumBlockSize = 0;
-			let minimumFrameSize = Infinity;
-			let maximumFrameSize = 0;
-			let totalSamples = 0;
-			for (let i = 0; i < this.blockSizes.length; i++) {
-				minimumFrameSize = Math.min(minimumFrameSize, this.frameSizes[i]!);
-				maximumFrameSize = Math.max(maximumFrameSize, this.frameSizes[i]!);
-				maximumBlockSize = Math.max(maximumBlockSize, this.blockSizes[i]!);
-				totalSamples += this.blockSizes[i]!;
+			let minimumBlockSize = this.minimumBlockSize;
+			let maximumBlockSize = this.maximumBlockSize;
+			let minimumFrameSize = this.minimumFrameSize;
+			let maximumFrameSize = this.maximumFrameSize;
 
-				// Excluding the last frame from block size calculation
-				// https://www.rfc-editor.org/rfc/rfc9639.html#name-streaminfo
-				// "The minimum block size (in samples) used in the stream, excluding the last block."
-				const isLastFrame = i === this.blockSizes.length - 1;
-				if (isLastFrame) {
-					continue;
-				}
-				minimumBlockSize = Math.min(minimumBlockSize, this.blockSizes[i]!);
-			}
-
-			if (this.blockSizes.length === 0) {
+			if (this.frameCount === 0) {
 				// There are no frames to derive these from, so let's use the full valid range like we do for
 				// append-only output
 				minimumBlockSize = 16;
 				maximumBlockSize = 65535;
 				minimumFrameSize = 0;
 				maximumFrameSize = 0;
+			} else if (this.frameCount === 1) {
+				// The only block is also the last one, so it's a fixed block size stream. Being the last block, it may
+				// be shorter than 16 samples, which STREAMINFO's block sizes must never go below
+				maximumBlockSize = Math.max(maximumBlockSize, 16);
+				minimumBlockSize = maximumBlockSize;
 			}
 
 			assert(this.channels !== null);
@@ -374,7 +388,7 @@ export class FlacMuxer extends Muxer {
 				sampleRate: this.sampleRate,
 				channels: this.channels,
 				bitsPerSample: this.bitsPerSample,
-				totalSamples,
+				totalSamples: this.totalSamples,
 			});
 		}
 

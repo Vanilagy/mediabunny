@@ -28,7 +28,14 @@ import { BufferTarget } from '../target';
 import { assert, computeRationalApproximation, last, promiseWithResolvers, Rational, simplifyRational } from '../misc';
 import { IsobmffOutputFormatOptions, IsobmffOutputFormat, MovOutputFormat, CmafOutputFormat } from '../output-format';
 import { inlineTimestampRegex, SubtitleConfig, SubtitleCue, SubtitleMetadata } from '../subtitles';
-import { aacChannelMap, aacFrequencyTable, buildAacAudioSpecificConfig } from '../../shared/aac-misc';
+import {
+	aacChannelMap,
+	aacFrequencyTable,
+	AacProgramConfigElement,
+	buildAacAudioSpecificConfig,
+	getAacProgramConfigElementChannelCount,
+	readAdtsProgramConfigElement,
+} from '../../shared/aac-misc';
 import {
 	OPUS_PRE_ROLL_DURATION,
 	OPUS_SAMPLE_RATE,
@@ -51,6 +58,7 @@ import {
 	parseOpusTocByte,
 	serializeAvcDecoderConfigurationRecord,
 	serializeHevcDecoderConfigurationRecord,
+	splitEac3AudioFrames,
 } from '../codec-data';
 import { buildIsobmffMimeType, TIMESTAMP_OFFSET } from './isobmff-misc';
 import { MAX_BOX_HEADER_SIZE, MIN_BOX_HEADER_SIZE } from './isobmff-reader';
@@ -76,9 +84,6 @@ type Chunk = {
 	offset: number | null;
 	// In the case of a fragmented file, this indicates the position of the moof box pointing to the data in this chunk
 	moofOffset: number | null;
-	// In the case of a fragmented file, this indicates the index of the traf box in the moof box pointing to the data
-	// in this chunk
-	trafIndex: number | null;
 };
 
 export type IsobmffTrackData = {
@@ -96,11 +101,16 @@ export type IsobmffTrackData = {
 
 	finalizedChunks: Chunk[];
 	currentChunk: Chunk | null;
+	tfraEntries: {
+		timestamp: number;
+		moofOffset: number;
+		trafIndex: number;
+		sampleIndex: number;
+	}[];
 	compactlyCodedChunkTable: {
 		firstChunk: number;
 		samplesPerChunk: number;
 	}[];
-	closed: boolean;
 
 	// 0 means unknown
 	avgBitrate: number;
@@ -140,6 +150,10 @@ export type IsobmffTrackData = {
 		 */
 		requiresAdtsStripping: boolean;
 		primingPacket: EncodedPacket | null;
+		pendingEac3Packets: {
+			packet: EncodedPacket;
+			blockCount: number;
+		}[];
 		preroll: {
 			packetCount: number;
 			accumulatedAudioSamples: number;
@@ -153,7 +167,11 @@ export type IsobmffTrackData = {
 		config: SubtitleConfig;
 	};
 	lastCueEndTimestamp: number | null;
-	cueQueue: SubtitleCue[];
+	cueQueue: {
+		cue: SubtitleCue;
+		start: number;
+		end: number;
+	}[];
 	nextSourceId: number;
 	cueToSourceId: WeakMap<SubtitleCue, number>;
 });
@@ -229,6 +247,7 @@ export class IsobmffMuxer extends Muxer {
 	private ftypSize: number | null = null;
 
 	trackDatas: IsobmffTrackData[] = [];
+	private closedTracks = new Set<OutputTrack>();
 	private allTracksKnown = promiseWithResolvers();
 
 	creationTime!: number;
@@ -259,142 +278,144 @@ export class IsobmffMuxer extends Muxer {
 	async start() {
 		const release = await this.mutex.acquire();
 
-		const creationDate = this.output._metadataTags.creationTime === undefined
-			? new Date()
-			: this.output._metadataTags.creationTime;
-		this.creationTime = creationDate
-			? Math.floor(creationDate.getTime() / 1000) + TIMESTAMP_OFFSET
-			: 0;
-		if (creationDate && this.creationTime <= 0) {
-			throw new Error('creationTime must be after 1904-01-01T00:00:00Z for MP4/QuickTime files.');
-		}
-
-		if (!this.isCmaf) {
-			this.writer = await this.output._getRootWriter(target => (
-				this.formatOptions.fastStart !== undefined
-					? this.formatOptions.fastStart === 'fragmented'
-					: target instanceof BufferTarget // Since if this is the case we'll use 'in-memory'
-			));
-			this.boxWriter = new IsobmffBoxWriter(this.writer);
-
-			// If the fastStart option isn't defined, enable in-memory fast start if the target is an ArrayBuffer, as
-			// the memory usage remains identical
-			this.fastStart = this.formatOptions.fastStart
-				?? (this.writer.target instanceof BufferTarget ? 'in-memory' : false);
-			this.isFragmented = this.fastStart === 'fragmented';
-		} else {
-			this.fastStart = 'fragmented';
-			this.isFragmented = true;
-		}
-
-		if (this.isCmaf) {
-			if (!this.output._hasInitTarget()) {
-				throw new Error(
-					`CMAF outputs require the initTarget field in OutputOptions to be set; the init segment`
-					+ ` will be written to it.`,
-				);
+		try {
+			const creationDate = this.output._metadataTags.creationTime === undefined
+				? new Date()
+				: this.output._metadataTags.creationTime;
+			this.creationTime = creationDate
+				? Math.floor(creationDate.getTime() / 1000) + TIMESTAMP_OFFSET
+				: 0;
+			if (creationDate && this.creationTime <= 0) {
+				throw new Error('creationTime must be after 1904-01-01T00:00:00Z for MP4/QuickTime files.');
 			}
 
-			// Set up the init writer to which we'll write the init segment
-			const initTarget = await this.output._getInitTarget();
-			const initWriter = new Writer(initTarget, true);
-			initWriter.start();
+			if (!this.isCmaf) {
+				this.writer = await this.output._getRootWriter(target => (
+					this.formatOptions.fastStart !== undefined
+						? this.formatOptions.fastStart === 'in-memory' || this.formatOptions.fastStart === 'fragmented'
+						: target instanceof BufferTarget // Since if this is the case we'll use 'in-memory'
+				));
+				this.boxWriter = new IsobmffBoxWriter(this.writer);
 
-			this.initWriter = initWriter;
-			this.initBoxWriter = new IsobmffBoxWriter(initWriter);
-		}
-
-		const holdsAvc = this.output.tracks.some(x => x.isVideoTrack() && x.source._codec === 'avc');
-
-		// Write the header
-		{
-			const boxWriter = this.initBoxWriter ?? this.boxWriter;
-			assert(boxWriter);
-
-			if (this.formatOptions.onFtyp) {
-				boxWriter.writer.startTrackingWrites();
+				// If the fastStart option isn't defined, enable in-memory fast start if the target is an ArrayBuffer,
+				// as the memory usage remains identical
+				this.fastStart = this.formatOptions.fastStart
+					?? (this.writer.target instanceof BufferTarget ? 'in-memory' : false);
+				this.isFragmented = this.fastStart === 'fragmented';
+			} else {
+				this.fastStart = 'fragmented';
+				this.isFragmented = true;
 			}
-
-			boxWriter.writeBox(ftyp({
-				isQuickTime: this.isQuickTime,
-				holdsAvc: holdsAvc,
-				fragmented: this.isFragmented,
-				cmaf: this.isCmaf,
-			}));
-
-			if (this.formatOptions.onFtyp) {
-				const { data, start } = boxWriter.writer.stopTrackingWrites();
-				this.formatOptions.onFtyp(data, start);
-			}
-
-			this.ftypSize = boxWriter.writer.getPos();
 
 			if (this.isCmaf) {
-				await this.initWriter!.flush();
-			}
-		}
+				if (!this.output._hasInitTarget()) {
+					throw new Error(
+						`CMAF outputs require the initTarget field in OutputOptions to be set; the init segment`
+						+ ` will be written to it.`,
+					);
+				}
 
-		if (this.fastStart === 'in-memory') {
-			// We're write at finalization
-		} else if (this.fastStart === 'reserve') {
-			// Validate that all tracks have set maximumPacketCount
+				// Set up the init writer to which we'll write the init segment
+				const initTarget = await this.output._getInitTarget();
+				const initWriter = new Writer(initTarget, true);
+				initWriter.start();
+
+				this.initWriter = initWriter;
+				this.initBoxWriter = new IsobmffBoxWriter(initWriter);
+			}
+
+			const holdsAvc = this.output.tracks.some(x => x.isVideoTrack() && x.source._codec === 'avc');
+
+			// Write the header
+			{
+				const boxWriter = this.initBoxWriter ?? this.boxWriter;
+				assert(boxWriter);
+
+				if (this.formatOptions.onFtyp) {
+					boxWriter.writer.startTrackingWrites();
+				}
+
+				boxWriter.writeBox(ftyp({
+					isQuickTime: this.isQuickTime,
+					holdsAvc: holdsAvc,
+					fragmented: this.isFragmented,
+					cmaf: this.isCmaf,
+				}));
+
+				if (this.formatOptions.onFtyp) {
+					const { data, start } = boxWriter.writer.stopTrackingWrites();
+					this.formatOptions.onFtyp(data, start);
+				}
+
+				this.ftypSize = boxWriter.writer.getPos();
+
+				if (this.isCmaf) {
+					await this.initWriter!.flush();
+				}
+			}
+
+			if (this.fastStart === 'in-memory') {
+				// We're write at finalization
+			} else if (this.fastStart === 'reserve') {
+				// Validate that all tracks have set maximumPacketCount
+				for (const track of this.output.tracks) {
+					if (track.metadata.maximumPacketCount === undefined) {
+						throw new Error(
+							'All tracks must specify maximumPacketCount in their metadata when using'
+							+ ' fastStart: \'reserve\'.',
+						);
+					}
+
+					// Sample counts are stored as u32 in the sample table
+					if (track.metadata.maximumPacketCount > 2 ** 32 - 1) {
+						throw new Error(
+							`Track #${track.id} has a maximumPacketCount of ${track.metadata.maximumPacketCount}, which`
+							+ ` exceeds the maximum of ${2 ** 32 - 1} packets per track that a non-fragmented file can`
+							+ ' hold.',
+						);
+					}
+				}
+
+				// We'll start writing once we know all tracks
+			} else if (this.isFragmented) {
+				// We write the moov box once we write out the first fragment to make sure we get the decoder configs
+			} else {
+				assert(this.writer);
+				assert(this.boxWriter);
+
+				if (this.formatOptions.onMdat) {
+					this.writer.startTrackingWrites();
+				}
+
+				this.mdat = mdat(true); // Reserve large size by default, can refine this when finalizing.
+				this.boxWriter.writeBox(this.mdat);
+			}
+
+			await this.writer?.flush();
+
 			for (const track of this.output.tracks) {
-				if (track.metadata.maximumPacketCount === undefined) {
-					throw new Error(
-						'All tracks must specify maximumPacketCount in their metadata when using'
-						+ ' fastStart: \'reserve\'.',
+				if (track.isVideoTrack() && track.metadata.decoderConfig) {
+					this.getVideoTrackData(
+						track,
+						track.metadata.primingPacket ?? null,
+						{ decoderConfig: track.metadata.decoderConfig },
+					);
+				} else if (track.isAudioTrack() && track.metadata.decoderConfig) {
+					this.getAudioTrackData(
+						track,
+						track.metadata.primingPacket ?? null,
+						{ decoderConfig: track.metadata.decoderConfig },
 					);
 				}
-
-				// Sample counts are stored as u32 in the sample table
-				if (track.metadata.maximumPacketCount > 2 ** 32 - 1) {
-					throw new Error(
-						`Track #${track.id} has a maximumPacketCount of ${track.metadata.maximumPacketCount}, which`
-						+ ` exceeds the maximum of ${2 ** 32 - 1} packets per track that a non-fragmented file can`
-						+ ' hold.',
-					);
-				}
 			}
-
-			// We'll start writing once we know all tracks
-		} else if (this.isFragmented) {
-			// We write the moov box once we write out the first fragment to make sure we get the decoder configs
-		} else {
-			assert(this.writer);
-			assert(this.boxWriter);
-
-			if (this.formatOptions.onMdat) {
-				this.writer.startTrackingWrites();
-			}
-
-			this.mdat = mdat(true); // Reserve large size by default, can refine this when finalizing.
-			this.boxWriter.writeBox(this.mdat);
+		} finally {
+			release();
 		}
-
-		await this.writer?.flush();
-
-		for (const track of this.output.tracks) {
-			if (track.isVideoTrack() && track.metadata.decoderConfig) {
-				this.getVideoTrackData(
-					track,
-					track.metadata.primingPacket ?? null,
-					{ decoderConfig: track.metadata.decoderConfig },
-				);
-			} else if (track.isAudioTrack() && track.metadata.decoderConfig) {
-				this.getAudioTrackData(
-					track,
-					track.metadata.primingPacket ?? null,
-					{ decoderConfig: track.metadata.decoderConfig },
-				);
-			}
-		}
-
-		release();
 	}
 
 	private allTracksAreKnown() {
 		for (const track of this.output.tracks) {
-			if (!track.source._closed && !this.trackDatas.some(x => x.track === track)) {
+			if (!this.closedTracks.has(track) && !this.trackDatas.some(x => x.track === track)) {
 				return false; // We haven't seen a sample from this open track yet
 			}
 		}
@@ -528,8 +549,8 @@ export class IsobmffMuxer extends Muxer {
 			startTimestampOffset: null,
 			finalizedChunks: [],
 			currentChunk: null,
+			tfraEntries: [],
 			compactlyCodedChunkTable: [],
-			closed: false,
 			avgBitrate: track.source._nominalBitrate ?? track.metadata.averageBitrate ?? 0,
 			maxBitrate: track.source._nominalBitrate ?? track.metadata.bitrate ?? 0,
 		};
@@ -576,17 +597,31 @@ export class IsobmffMuxer extends Muxer {
 				);
 			}
 
-			const sampleRate = aacFrequencyTable[adtsFrame.samplingFrequencyIndex];
-			const numberOfChannels = aacChannelMap[adtsFrame.channelConfiguration];
+			let numberOfChannels: number;
+			let programConfigElement: AacProgramConfigElement | null = null;
+			if (adtsFrame.channelConfiguration === 0) {
+				// The channel layout is described by a PCE in the frame, which has to move into the description
+				const headerSize = adtsFrame.crcCheck === null
+					? MIN_ADTS_FRAME_HEADER_SIZE
+					: MAX_ADTS_FRAME_HEADER_SIZE;
+				const result = readAdtsProgramConfigElement(packet.data.subarray(headerSize));
+				if (!result) {
+					throw new Error(
+						'ADTS frames with channel configuration 0 must begin with a program config element.',
+					);
+				}
 
-			if (sampleRate === undefined || numberOfChannels === undefined) {
-				throw new Error('Invalid ADTS frame header.');
+				programConfigElement = result.programConfigElement;
+				numberOfChannels = getAacProgramConfigElementChannelCount(programConfigElement);
+			} else {
+				numberOfChannels = aacChannelMap[adtsFrame.channelConfiguration]!;
 			}
 
 			decoderConfig.description = buildAacAudioSpecificConfig({
 				objectType: adtsFrame.objectType,
-				outputSampleRate: sampleRate,
+				outputSampleRate: aacFrequencyTable[adtsFrame.samplingFrequencyIndex]!,
 				outputNumberOfChannels: numberOfChannels,
+				programConfigElement,
 			});
 			requiresAdtsStripping = true;
 		}
@@ -619,6 +654,7 @@ export class IsobmffMuxer extends Muxer {
 				expectedNextPcmPacketTimestamp: null,
 				requiresAdtsStripping,
 				primingPacket: packet,
+				pendingEac3Packets: [],
 				preroll: {
 					packetCount: 0,
 					accumulatedAudioSamples: 0,
@@ -636,8 +672,8 @@ export class IsobmffMuxer extends Muxer {
 			startTimestampOffset: null,
 			finalizedChunks: [],
 			currentChunk: null,
+			tfraEntries: [],
 			compactlyCodedChunkTable: [],
-			closed: false,
 			avgBitrate: track.source._nominalBitrate ?? track.metadata.averageBitrate ?? 0,
 			maxBitrate: track.source._nominalBitrate ?? track.metadata.bitrate ?? 0,
 		};
@@ -681,8 +717,8 @@ export class IsobmffMuxer extends Muxer {
 			startTimestampOffset: null,
 			finalizedChunks: [],
 			currentChunk: null,
+			tfraEntries: [],
 			compactlyCodedChunkTable: [],
-			closed: false,
 			avgBitrate: track.source._nominalBitrate ?? track.metadata.averageBitrate ?? 0,
 			maxBitrate: track.source._nominalBitrate ?? track.metadata.bitrate ?? 0,
 
@@ -762,6 +798,14 @@ export class IsobmffMuxer extends Muxer {
 					? MIN_ADTS_FRAME_HEADER_SIZE
 					: MAX_ADTS_FRAME_HEADER_SIZE;
 				packetData = packetData.subarray(headerLength);
+
+				if (adtsFrame.channelConfiguration === 0) {
+					// The description already carries the PCE
+					const result = readAdtsProgramConfigElement(packetData);
+					if (result) {
+						packetData = packetData.subarray(result.size);
+					}
+				}
 			}
 
 			this.validateTimestamp(
@@ -769,6 +813,31 @@ export class IsobmffMuxer extends Muxer {
 				packet.timestamp,
 				packet.type === 'key',
 			);
+
+			if (track.source._codec === 'eac3') {
+				// An MP4 sample holds six blocks' worth of E-AC-3 frames (ETSI TS 102 366, Annex F), so shorter frames
+				// get merged
+				const frames = splitEac3AudioFrames(packetData);
+				const blockCount = frames
+					? frames.reduce((sum, frame) => sum + frame.blockCount, 0)
+					: 6; // Unparsable data counts as a whole sample
+
+				const pending = trackData.info.pendingEac3Packets;
+				const totalBlockCount = pending.reduce((sum, x) => sum + x.blockCount, 0) + blockCount;
+				if (totalBlockCount > 6) {
+					throw new Error('E-AC-3 frames must add up to exactly six blocks to be muxed into MP4 samples.');
+				}
+
+				pending.push({
+					packet,
+					blockCount,
+				});
+				if (totalBlockCount === 6) {
+					await this.writePendingEac3Packets(trackData);
+				}
+
+				return;
+			}
 
 			let timestamp = packet.timestamp;
 			let duration = packet.duration;
@@ -850,27 +919,29 @@ export class IsobmffMuxer extends Muxer {
 
 	private async padWithSilence(trackData: IsobmffAudioTrackData, timestamp: number, duration: number) {
 		const deltaInTimescale = intoTimescale(duration, trackData.timescale);
-		duration = deltaInTimescale / trackData.timescale;
+		const { sampleSize, silentValue } = parsePcmCodec(
+			trackData.info.decoderConfig.codec as PcmAudioCodec,
+		);
 
-		if (deltaInTimescale > 0) {
-			const { sampleSize, silentValue } = parsePcmCodec(
-				trackData.info.decoderConfig.codec as PcmAudioCodec,
-			);
-			const samplesNeeded = deltaInTimescale * trackData.info.numberOfChannels;
-			const data = new Uint8Array(sampleSize * samplesNeeded).fill(silentValue);
+		// Pad at most a second at a time so long gaps don't need huge allocations
+		const bytesPerFrame = sampleSize * trackData.info.numberOfChannels;
+		const silence = new Uint8Array(bytesPerFrame * Math.min(deltaInTimescale, trackData.timescale))
+			.fill(silentValue);
 
+		for (let offset = 0; offset < deltaInTimescale; offset += trackData.timescale) {
+			const frameCount = Math.min(deltaInTimescale - offset, trackData.timescale);
 			const paddingSample = this.createSampleForTrack(
 				trackData,
-				new Uint8Array(data.buffer),
-				timestamp,
-				duration,
+				silence.subarray(0, bytesPerFrame * frameCount),
+				timestamp + offset / trackData.timescale,
+				frameCount / trackData.timescale,
 				'key',
 				0,
 			);
 			await this.registerSample(trackData, paddingSample);
 		}
 
-		return duration;
+		return deltaInTimescale / trackData.timescale;
 	}
 
 	async addSubtitleCue(track: OutputSubtitleTrack, cue: SubtitleCue, meta?: SubtitleMetadata) {
@@ -882,8 +953,20 @@ export class IsobmffMuxer extends Muxer {
 			this.validateTimestamp(trackData.track, cue.timestamp, true);
 
 			if (track.source._codec === 'webvtt') {
-				trackData.cueQueue.push(cue);
-				await this.processWebVTTCues(trackData, cue.timestamp);
+				// Snapping to the timescale makes touching cues compare equal despite floating point error
+				const start = intoTimescale(cue.timestamp, trackData.timescale) / trackData.timescale;
+				const end = intoTimescale(cue.timestamp + cue.duration, trackData.timescale) / trackData.timescale;
+
+				// Cues without duration are never visible and can't be laid out into samples, so they're dropped
+				if (end > start) {
+					trackData.cueQueue.push({
+						cue,
+						start,
+						end,
+					});
+				}
+
+				await this.processWebVTTCues(trackData, start);
 			} else {
 				// TODO
 			}
@@ -897,15 +980,15 @@ export class IsobmffMuxer extends Muxer {
 		// overlapping samples require special logic. The algorithm produces the format specified in ISO 14496-30.
 
 		while (trackData.cueQueue.length > 0) {
-			trackData.lastCueEndTimestamp ??= Math.min(0, trackData.cueQueue[0]!.timestamp);
+			trackData.lastCueEndTimestamp ??= Math.min(0, trackData.cueQueue[0]!.start);
 
 			const timestamps = new Set<number>([]);
-			for (const cue of trackData.cueQueue) {
-				assert(cue.timestamp <= until);
-				assert(trackData.lastCueEndTimestamp <= cue.timestamp + cue.duration);
+			for (const { start, end } of trackData.cueQueue) {
+				assert(start <= until);
+				assert(trackData.lastCueEndTimestamp <= end);
 
-				timestamps.add(Math.max(cue.timestamp, trackData.lastCueEndTimestamp)); // Start timestamp
-				timestamps.add(cue.timestamp + cue.duration); // End timestamp
+				timestamps.add(Math.max(start, trackData.lastCueEndTimestamp)); // Start timestamp
+				timestamps.add(end); // End timestamp
 			}
 
 			const sortedTimestamps = [...timestamps].sort((a, b) => a - b);
@@ -941,18 +1024,17 @@ export class IsobmffMuxer extends Muxer {
 			this.auxWriter.seek(0);
 
 			for (let i = 0; i < trackData.cueQueue.length; i++) {
-				const cue = trackData.cueQueue[i]!;
+				const { cue, start, end } = trackData.cueQueue[i]!;
 
-				if (cue.timestamp >= sampleEnd) {
+				if (start >= sampleEnd) {
 					break;
 				}
 
 				inlineTimestampRegex.lastIndex = 0;
 				const containsTimestamp = inlineTimestampRegex.test(cue.text);
 
-				const endTimestamp = cue.timestamp + cue.duration;
 				let sourceId = trackData.cueToSourceId.get(cue);
-				if (sourceId === undefined && sampleEnd < endTimestamp) {
+				if (sourceId === undefined && sampleEnd < end) {
 					// We know this cue will appear in more than one sample, therefore we need to mark it with a
 					// unique ID
 					sourceId = trackData.nextSourceId++;
@@ -974,7 +1056,7 @@ export class IsobmffMuxer extends Muxer {
 				);
 				this.auxBoxWriter.writeBox(box);
 
-				if (endTimestamp === sampleEnd) {
+				if (end === sampleEnd) {
 					// The cue won't appear in any future sample, so we're done with it
 					trackData.cueQueue.splice(i--, 1);
 				}
@@ -1046,7 +1128,9 @@ export class IsobmffMuxer extends Muxer {
 			return;
 		}
 
-		const sortedTimestamps = trackData.timestampProcessingQueue.map(x => x.timestamp).sort((a, b) => a - b);
+		const queue = trackData.timestampProcessingQueue;
+		const sortedTimestamps = queue.map(x => x.timestamp).sort((a, b) => a - b);
+		const firstTimestampInTimescale = intoTimescale(sortedTimestamps[0]!, trackData.timescale);
 
 		if (this.isFragmented) {
 			trackData.startTimestampOffset ??= Math.min(sortedTimestamps[0]!, 0);
@@ -1054,17 +1138,31 @@ export class IsobmffMuxer extends Muxer {
 			trackData.startTimestampOffset ??= sortedTimestamps[0]!;
 		}
 
-		for (let i = 0; i < trackData.timestampProcessingQueue.length; i++) {
-			const sample = trackData.timestampProcessingQueue[i]!;
+		// Since the user only supplies presentation time & decode order, we have to reverse-engineer from that a
+		// sensible decode timestamp, which is a concept in ISOBMFF: we hand out the sorted presentation timestamps in
+		// decode order. The first group starts at its lowest timestamp, every following group exactly where the
+		// previous one ended, so that there are no gaps or overlaps in the decode timeline.
+		let groupStartTimescaleUnits: number;
+		if (trackData.lastTimescaleUnits === null) {
+			groupStartTimescaleUnits = firstTimestampInTimescale;
+		} else {
+			assert(trackData.lastSample);
+			groupStartTimescaleUnits = Math.round(trackData.lastTimescaleUnits)
+				+ trackData.lastSample.timescaleUnitsToNextSample;
+		}
 
-			// Since the user only supplies presentation time, but these may be out of order, we reverse-engineer from
-			// that a sensible decode timestamp. The notion of a decode timestamp doesn't really make sense
-			// (presentation timestamp & decode order are all you need), but it is a concept in ISOBMFF so we need to
-			// model it.
-			sample.decodeTimestamp = sortedTimestamps[i]!;
+		let lastDecodeStep = 0;
+
+		for (let i = 0; i < queue.length; i++) {
+			const sample = queue[i]!;
+
+			const decodeTimescaleUnits = groupStartTimescaleUnits
+				+ intoTimescale(sortedTimestamps[i]!, trackData.timescale)
+				- firstTimestampInTimescale;
+			sample.decodeTimestamp = decodeTimescaleUnits / trackData.timescale;
 
 			const sampleCompositionTimeOffset
-				= intoTimescale(sample.timestamp - sample.decodeTimestamp, trackData.timescale);
+				= intoTimescale(sample.timestamp, trackData.timescale) - decodeTimescaleUnits;
 			const durationInTimescale = intoTimescale(sample.duration, trackData.timescale);
 
 			if (trackData.lastTimescaleUnits !== null) {
@@ -1076,6 +1174,7 @@ export class IsobmffMuxer extends Muxer {
 
 				trackData.lastTimescaleUnits += delta;
 				trackData.lastSample.timescaleUnitsToNextSample = delta;
+				lastDecodeStep = delta;
 
 				if (!this.isFragmented) {
 					let lastTableEntry = last(trackData.timeToSampleTable);
@@ -1152,16 +1251,18 @@ export class IsobmffMuxer extends Muxer {
 		assert(trackData.lastSample);
 		assert(trackData.lastTimescaleUnits !== null);
 
-		if (nextSample !== undefined && trackData.lastSample.timescaleUnitsToNextSample === 0) {
-			assert(nextSample.type === 'key');
+		if (nextSample) {
+			// The last sample fills the time until the next key frame, where the next group starts. The next sample
+			// will also set the last sample's duration, but the last sample may get written before that.
+			const nextTimestampInTimescale = intoTimescale(nextSample.timestamp, trackData.timescale);
+			const stepToNextKeyFrame = nextTimestampInTimescale - Math.round(trackData.lastTimescaleUnits);
 
-			// Given the next sample, we can make a guess about the duration of the last sample. This avoids having
-			// the last sample's duration in each fragment be "0" for fragmented files. The guess we make here is
-			// actually correct most of the time, since typically, no delta frame with a lower timestamp follows the key
-			// frame (although it can happen).
-			const timescaleUnits = intoTimescale(nextSample.timestamp, trackData.timescale, false);
-			const delta = Math.round(timescaleUnits - trackData.lastTimescaleUnits);
-			trackData.lastSample.timescaleUnitsToNextSample = delta;
+			// With open GOPs, the last sample's decode timestamp may already lie past the next key frame. Then, it
+			// still gets a regular decode step to keep decode timestamps strictly increasing, and the next group starts
+			// later. If we didn't do this, we'd get duplicate DTSs.
+			trackData.lastSample.timescaleUnitsToNextSample = stepToNextKeyFrame > 0
+				? stepToNextKeyFrame
+				: lastDecodeStep;
 		}
 	}
 
@@ -1186,7 +1287,7 @@ export class IsobmffMuxer extends Muxer {
 				if (trackData.samples.length > maximumPacketCount) {
 					throw new Error(
 						`Track #${trackData.track.id} has already reached the maximum packet count`
-						+ ` (${maximumPacketCount}). Either add less packets or increase the maximum packet count.`,
+						+ ` (${maximumPacketCount}). Either add fewer packets or increase the maximum packet count.`,
 					);
 				}
 			}
@@ -1218,13 +1319,18 @@ export class IsobmffMuxer extends Muxer {
 						return firstQueuedSample.type === 'key';
 					}
 
-					return otherTrackData.closed;
+					return this.closedTracks.has(otherTrackData.track);
 				});
+
+				// The first fragment comes with the moov box, whose edit lists need the start offset of every track
+				const startOffsetsKnown = this.wroteFragmentedHeader
+					|| this.trackDatas.every(x => x.startTimestampOffset !== null || this.closedTracks.has(x.track));
 
 				if (
 					currentChunkDuration >= this.minimumFragmentDuration
 					&& keyFrameQueuedEverywhere
 					&& sample.timestamp > this.maxWrittenTimestamp
+					&& startOffsetsKnown
 				) {
 					beginNewChunk = true;
 					await this.finalizeFragment();
@@ -1256,7 +1362,6 @@ export class IsobmffMuxer extends Muxer {
 				samples: [],
 				offset: null,
 				moofOffset: null,
-				trafIndex: null,
 			};
 		}
 
@@ -1279,7 +1384,6 @@ export class IsobmffMuxer extends Muxer {
 		trackData.currentChunk = null;
 
 		trackData.finalizedChunks.push(chunk);
-		this.finalizedChunks.push(chunk);
 
 		let sampleCount = chunk.samples.length;
 		if (trackData.type === 'audio' && trackData.info.requiresPcmTransformation) {
@@ -1299,6 +1403,7 @@ export class IsobmffMuxer extends Muxer {
 
 		if (this.fastStart === 'in-memory') {
 			chunk.offset = 0; // We'll compute the proper offset when finalizing
+			this.finalizedChunks.push(chunk);
 			return;
 		}
 
@@ -1309,6 +1414,7 @@ export class IsobmffMuxer extends Muxer {
 			this.writer.write(sample.data);
 			sample.data = null; // Can be GC'd
 		}
+		chunk.samples.length = 0; // Only the chunk's offset is needed from now on
 
 		await this.writer.flush();
 	}
@@ -1328,7 +1434,7 @@ export class IsobmffMuxer extends Muxer {
 			let minTimestamp = Infinity;
 
 			for (const trackData of this.trackDatas) {
-				if (!isFinalCall && trackData.sampleQueue.length === 0 && !trackData.closed) {
+				if (!isFinalCall && trackData.sampleQueue.length === 0 && !this.closedTracks.has(trackData.track)) {
 					break outer;
 				}
 
@@ -1419,9 +1525,10 @@ export class IsobmffMuxer extends Muxer {
 			assert(trackData.currentChunk);
 			assert(trackData.startTimestampOffset !== null);
 
+			fragmentStartTimestamp = Math.min(fragmentStartTimestamp, trackData.currentChunk.startTimestamp);
+
 			trackData.currentChunk.offset = currentPos;
 			trackData.currentChunk.moofOffset = moofOffset;
-			trackData.currentChunk.trafIndex = i;
 			trackData.currentChunk.startTimestamp -= trackData.startTimestampOffset;
 
 			for (const sample of trackData.currentChunk.samples) {
@@ -1430,11 +1537,9 @@ export class IsobmffMuxer extends Muxer {
 				sample.timestamp -= trackData.startTimestampOffset;
 				sample.decodeTimestamp -= trackData.startTimestampOffset;
 			}
-
-			fragmentStartTimestamp = Math.min(fragmentStartTimestamp, trackData.currentChunk.startTimestamp);
 		}
 
-		const mdatSize = currentPos - mdatStartPos;
+		let mdatSize = currentPos - mdatStartPos;
 		const needsLargeMdatSize = mdatSize >= 2 ** 32;
 
 		if (needsLargeMdatSize) {
@@ -1443,6 +1548,15 @@ export class IsobmffMuxer extends Muxer {
 			for (const trackData of tracksInFragment) {
 				trackData.currentChunk!.offset! += MAX_BOX_HEADER_SIZE - MIN_BOX_HEADER_SIZE;
 			}
+
+			mdatSize += MAX_BOX_HEADER_SIZE - MIN_BOX_HEADER_SIZE;
+		}
+
+		// trun's data offset is a signed 32-bit integer relative to the moof
+		if (last(tracksInFragment)!.currentChunk!.offset! - moofOffset >= 2 ** 31) {
+			throw new Error(
+				'The data of a fragment\'s track must start less than 2 GiB after its moof box; use shorter fragments.',
+			);
 		}
 
 		if (this.formatOptions.onMoof) {
@@ -1482,9 +1596,24 @@ export class IsobmffMuxer extends Muxer {
 			this.formatOptions.onMdat(data, start);
 		}
 
-		for (const trackData of tracksInFragment) {
-			trackData.finalizedChunks.push(trackData.currentChunk!);
-			this.finalizedChunks.push(trackData.currentChunk!);
+		for (let i = 0; i < tracksInFragment.length; i++) {
+			const trackData = tracksInFragment[i]!;
+			assert(trackData.currentChunk);
+
+			if (!this.isCmaf) {
+				// tfra must point to sync samples, so skip fragments without one. This should never happen in practice
+				// since all fragments begin with a sync sample for every track anyways.
+				const sampleIndex = trackData.currentChunk.samples.findIndex(sample => sample.type === 'key');
+				if (sampleIndex !== -1) {
+					trackData.tfraEntries.push({
+						timestamp: trackData.currentChunk.samples[sampleIndex]!.timestamp,
+						moofOffset,
+						trafIndex: i,
+						sampleIndex,
+					});
+				}
+			}
+
 			trackData.currentChunk = null;
 		}
 
@@ -1554,29 +1683,33 @@ export class IsobmffMuxer extends Muxer {
 		return upperBound;
 	}
 
-	// eslint-disable-next-line @typescript-eslint/no-misused-promises
 	override async onTrackClose(track: OutputTrack) {
 		const release = await this.mutex.acquire();
 
-		const trackData = this.trackDatas.find(x => x.track === track);
-		if (trackData) {
-			trackData.closed = true;
-
-			if (trackData.type === 'subtitle' && track.source._codec === 'webvtt') {
+		try {
+			const trackData = this.trackDatas.find(x => x.track === track);
+			if (trackData?.type === 'subtitle' && track.source._codec === 'webvtt') {
 				await this.processWebVTTCues(trackData, Infinity);
 			}
+			if (trackData?.type === 'audio' && trackData.info.pendingEac3Packets.length > 0) {
+				await this.writePendingEac3Packets(trackData);
+			}
 
-			this.processTimestamps(trackData);
+			this.closedTracks.add(track);
+
+			if (trackData) {
+				this.processTimestamps(trackData);
+			}
+
+			if (this.allTracksAreKnown()) {
+				this.allTracksKnown.resolve();
+			}
+
+			// Since a track is now closed, we may be able to write out chunks that were previously waiting
+			await this.interleaveSamples();
+		} finally {
+			release();
 		}
-
-		if (this.allTracksAreKnown()) {
-			this.allTracksKnown.resolve();
-		}
-
-		// Since a track is now closed, we may be able to write out chunks that were previously waiting
-		await this.interleaveSamples();
-
-		release();
 	}
 
 	ensureOneEnabledTrack() {
@@ -1623,6 +1756,26 @@ export class IsobmffMuxer extends Muxer {
 		}
 	}
 
+	private async writePendingEac3Packets(trackData: IsobmffAudioTrackData) {
+		const packets = trackData.info.pendingEac3Packets.map(x => x.packet);
+		trackData.info.pendingEac3Packets.length = 0;
+
+		let data = packets[0]!.data;
+		if (packets.length > 1) {
+			data = new Uint8Array(packets.reduce((sum, packet) => sum + packet.data.byteLength, 0));
+
+			let offset = 0;
+			for (const packet of packets) {
+				data.set(packet.data, offset);
+				offset += packet.data.byteLength;
+			}
+		}
+
+		const duration = packets.reduce((sum, packet) => sum + packet.duration, 0);
+		const sample = this.createSampleForTrack(trackData, data, packets[0]!.timestamp, duration, 'key', 0);
+		await this.registerSample(trackData, sample);
+	}
+
 	/** Finalizes the file, making it ready for use. Must be called after all video and audio chunks have been added. */
 	async finalize() {
 		const release = await this.mutex.acquire();
@@ -1631,12 +1784,14 @@ export class IsobmffMuxer extends Muxer {
 		this.ensureOneEnabledTrack();
 
 		for (const trackData of this.trackDatas) {
-			trackData.closed = true;
-
 			if (trackData.type === 'subtitle' && trackData.track.source._codec === 'webvtt') {
 				await this.processWebVTTCues(trackData, Infinity);
 			}
+			if (trackData.type === 'audio' && trackData.info.pendingEac3Packets.length > 0) {
+				await this.writePendingEac3Packets(trackData);
+			}
 
+			this.closedTracks.add(trackData.track);
 			this.processTimestamps(trackData);
 		}
 
@@ -1705,17 +1860,24 @@ export class IsobmffMuxer extends Muxer {
 
 			// We know how many chunks there are, but computing the chunk positions requires an iterative approach:
 			// In order to know where the first chunk should go, we first need to know the size of the moov box. But we
-			// cannot write a proper moov box without first knowing all chunk positions. So, we generate a tentative
-			// moov box with placeholder values (0) for the chunk offsets to be able to compute its size. If it then
-			// turns out that appending all chunks exceeds 4 GiB, we need to repeat this process, now with the co64 box
-			// being used in the moov box instead, which will make it larger. After that, we definitely know the final
-			// size of the moov box and can compute the proper chunk positions.
+			// cannot write a proper moov box without first knowing all chunk positions, since tracks with chunks past
+			// 4 GiB need the larger co64 box, and a large mdat needs a larger header. So, we measure the boxes, place
+			// the chunks after them, and repeat until the measured sizes stop changing. This converges eventually:
+			// boxes only ever switch to their larger variants, which pushes the chunks further back, so they can never
+			// switch back.
 
-			for (let i = 0; i < 2; i++) {
-				const movieBox = moov(this);
-				const movieBoxSize = this.boxWriter.measureBox(movieBox);
-				mdatSize = this.boxWriter.measureBox(this.mdat);
-				let currentChunkPos = this.writer.getPos() + movieBoxSize + mdatSize;
+			let previousHeaderSize: number | null = null;
+			while (true) {
+				const movieBoxSize = this.boxWriter.measureBox(moov(this));
+				const mdatHeaderSize = this.boxWriter.measureBox(this.mdat);
+				const headerSize = movieBoxSize + mdatHeaderSize;
+				if (headerSize === previousHeaderSize) {
+					break;
+				}
+				previousHeaderSize = headerSize;
+
+				mdatSize = mdatHeaderSize;
+				let currentChunkPos = this.writer.getPos() + headerSize;
 
 				for (const chunk of this.finalizedChunks) {
 					chunk.offset = currentChunkPos;
@@ -1726,8 +1888,9 @@ export class IsobmffMuxer extends Muxer {
 					}
 				}
 
-				if (currentChunkPos < 2 ** 32) break;
-				if (mdatSize >= 2 ** 32) this.mdat.largeSize = true;
+				if (mdatSize >= 2 ** 32) {
+					this.mdat.largeSize = true;
+				}
 			}
 
 			if (this.formatOptions.onMoov) {
@@ -1755,6 +1918,8 @@ export class IsobmffMuxer extends Muxer {
 					this.writer.write(sample.data);
 					sample.data = null;
 				}
+
+				await this.writer.flush(); // Flush now so that the target doesn't buffer excessively
 			}
 
 			if (this.formatOptions.onMdat) {
@@ -1766,6 +1931,11 @@ export class IsobmffMuxer extends Muxer {
 				const contentSize = this.segmentHeaderSize !== null
 					? this.writer.getPos() - this.segmentHeaderSize
 					: 0;
+				if (contentSize >= 2 ** 31) {
+					throw new Error(
+						'CMAF segments must be smaller than 2 GiB, as their sidx box can\'t index anything larger.',
+					);
+				}
 
 				this.writer.seek(0);
 
@@ -1812,21 +1982,17 @@ export class IsobmffMuxer extends Muxer {
 					);
 				}
 
-				this.writer.seek(this.ftypSize);
-
-				if (this.formatOptions.onMoov) {
-					this.writer.startTrackingWrites();
-				}
-
-				this.boxWriter.writeBox(movieBox);
+				// The free box fills up the rest of the reserved space, behind the moov box
+				this.writer.seek(this.ftypSize + moovSize);
 				this.boxWriter.writeBox(free(reservedSpace - moovSize));
-			} else {
-				if (this.formatOptions.onMoov) {
-					this.writer.startTrackingWrites();
-				}
-
-				this.boxWriter.writeBox(movieBox);
+				this.writer.seek(this.ftypSize);
 			}
+
+			if (this.formatOptions.onMoov) {
+				this.writer.startTrackingWrites();
+			}
+
+			this.boxWriter.writeBox(movieBox);
 
 			if (this.formatOptions.onMoov) {
 				const { data, start } = this.writer.stopTrackingWrites();

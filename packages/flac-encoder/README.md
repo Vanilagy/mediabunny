@@ -28,6 +28,14 @@ Alternatively, directly include them using a script tag:
 
 This will expose the global objects `Mediabunny` and `MediabunnyFlacEncoder`. Use `mediabunny-flac-encoder.d.ts` to provide types for these globals. You can download the built distribution files from the [releases page](https://github.com/Vanilagy/mediabunny/releases).
 
+### Content Security Policy
+
+The encoder runs in a Web Worker, which by default is created from a `blob:` URL. If your Content Security Policy doesn't allow that, host `mediabunny-flac-encoder.worker.js` yourself and point the extension to it before encoding starts:
+```js
+globalThis[Symbol.for('@mediabunny/flac-encoder:workerUrl')] = '/path/to/mediabunny-flac-encoder.worker.js';
+```
+The value must be a string or `URL`. You can download the worker file from the [releases page](https://github.com/Vanilagy/mediabunny/releases); it's also included in the npm package under `dist/bundles/`. Since the encoder uses WebAssembly, your policy must also allow `'wasm-unsafe-eval'` in `script-src`.
+
 ## Usage
 
 ```ts
@@ -147,6 +155,6 @@ The build artifacts included in this repo, which are also the ones bundled into 
 - Emscripten 4.0.21 (`d6f42310010ddec0753a69bab01a4b33aae255b7`)
 - `src/bridge.c` of this package
 
-SHA-256 of the WASM binary inlined in `build/flac.js`: `ea25f2da12550128391e0d83465deb887c3bef96b7ee4a9b34ebb1d8202fffbe`
+SHA-256 of the WASM binary inlined in `build/flac.js`: `0f1275da2fa046d33d4e3cabeea7054b418c4f7faa699404e8a3658158f87357`
 
 libFLAC is licensed under Xiph.Org's BSD-style license; its copyright notice and license are in [`licenses/libflac`](./licenses/libflac).

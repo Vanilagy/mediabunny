@@ -196,6 +196,11 @@ const i64 = (value: number) => {
 	return [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]] as number[];
 };
 
+const f64 = (value: number) => {
+	view.setFloat64(0, value, false);
+	return [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]] as number[];
+};
+
 const fixed_8_8 = (value: number) => {
 	view.setInt16(0, 2 ** 8 * value, false);
 	return [bytes[0], bytes[1]] as number[];
@@ -352,10 +357,17 @@ export const styp = () => box('styp', [
 
 /** Segment Index Box */
 export const sidx = (muxer: IsobmffMuxer, referencedSize: number) => {
+	assert(referencedSize < 2 ** 31);
+
 	const earliestPresentationTime = Math.max(0, muxer.minWrittenTimestamp);
 	let duration = Math.max(0, muxer.maxWrittenEndTimestamp - earliestPresentationTime);
 	if (!Number.isFinite(duration)) {
 		duration = 0;
+	}
+
+	const durationInTimescale = intoTimescale(duration, GLOBAL_TIMESCALE);
+	if (durationInTimescale >= 2 ** 32) {
+		throw new Error('CMAF segments must be shorter than 20.712612 hours.');
 	}
 
 	return fullBox('sidx', 1, 0, [
@@ -365,8 +377,8 @@ export const sidx = (muxer: IsobmffMuxer, referencedSize: number) => {
 		u64(0), // First offset
 		u16(0), // Reserved
 		u16(1), // Reference count
-		u32(referencedSize & 0x7fffffff), // Reference type (0) + referenced size
-		u32(intoTimescale(duration, GLOBAL_TIMESCALE)), // Subsegment duration
+		u32(referencedSize), // Reference type (0) + referenced size
+		u32(durationInTimescale), // Subsegment duration
 		u32(0), // Starts with SAP + SAP type + SAP delta time (no information provided)
 	]);
 };
@@ -578,7 +590,13 @@ export const edts = (trackData: IsobmffTrackData) => {
 /** Media Box: Describes and define a track's media type and sample data. */
 export const mdia = (trackData: IsobmffTrackData, creationTime: number) => box('mdia', undefined, [
 	mdhd(trackData, creationTime),
-	hdlr(true, TRACK_TYPE_TO_COMPONENT_SUBTYPE[trackData.type], TRACK_TYPE_TO_HANDLER_NAME[trackData.type]),
+	hdlr(
+		true,
+		TRACK_TYPE_TO_COMPONENT_SUBTYPE[trackData.type],
+		TRACK_TYPE_TO_HANDLER_NAME[trackData.type],
+		undefined,
+		trackData.muxer.isQuickTime,
+	),
 	minf(trackData),
 ]);
 
@@ -624,13 +642,14 @@ export const hdlr = (
 	handlerType: string,
 	name: string,
 	manufacturer = '\0\0\0\0',
+	isQuickTime = false,
 ) => fullBox('hdlr', 0, 0, [
 	hasComponentType ? ascii('mhlr') : u32(0), // Component type
 	ascii(handlerType), // Component subtype
 	ascii(manufacturer), // Component manufacturer
 	u32(0), // Component flags
 	u32(0), // Component flags mask
-	ascii(name, true), // Component name
+	isQuickTime ? [u8(name.length), ascii(name)] : ascii(name, true), // Component name, a Pascal string for QuickTime
 ]);
 
 /**
@@ -856,7 +875,7 @@ export const vpcC = (trackData: IsobmffVideoTrackData) => {
 	const profile = Number(parts[1]);
 	const level = Number(parts[2]);
 
-	const bitDepth = Number(parts[3]);
+	const bitDepth = parts[3] ? Number(parts[3]) : 8; // VP8 is always 8-bit
 	const chromaSubsampling = parts[4] ? Number(parts[4]) : 1; // 4:2:0 colocated with luma (0,0)
 	const videoFullRangeFlag = parts[8] ? Number(parts[8]) : Number(decoderConfig.colorSpace?.fullRange ?? 0);
 	const thirdByte = (bitDepth << 4) + (chromaSubsampling << 1) + videoFullRangeFlag;
@@ -898,24 +917,38 @@ export const soundSampleDescription = (
 	compressionType: string,
 	trackData: IsobmffAudioTrackData,
 ) => {
-	let version = 0;
+	let version: 0 | 1 | 2 = 0;
 	let contents: NestedNumberArray;
 	let sampleSizeInBits = 16;
+	let sampleEntrySampleRate = trackData.info.sampleRate;
+	let configurationBox = audioCodecToConfigurationBox(
+		trackData.track.source._codec,
+		trackData.muxer.isQuickTime,
+	)?.(trackData) ?? null;
 
 	const isPcmCodec = (PCM_AUDIO_CODECS as readonly AudioCodec[]).includes(trackData.track.source._codec);
 	if (isPcmCodec) {
 		const codec = trackData.track.source._codec as PcmAudioCodec;
 		const { sampleSize } = parsePcmCodec(codec);
 		sampleSizeInBits = 8 * sampleSize;
+	} else if (trackData.track.source._codec === 'flac') {
+		const description = trackData.info.decoderConfig?.description;
+		assert(description);
 
-		if (sampleSizeInBits > 16) {
-			version = 1;
+		const bitstream = new Bitstream(toUint8Array(description));
+		bitstream.skipBits(167); // 'fLaC', block header, block and frame sizes, sample rate and channel count
+		sampleSizeInBits = bitstream.readBits(5) + 1; // The sample entry must state STREAMINFO's bit depth
+
+		// The FLAC mapping asks us to halve the rate until it fits (weird but sure)
+		while (sampleEntrySampleRate >= 2 ** 16) {
+			sampleEntrySampleRate = Math.floor(sampleEntrySampleRate / 2);
 		}
 	}
 
 	// TrueHD's sample entry is defined on top of version 0, with its own sample rate layout
 	if (trackData.muxer.isQuickTime && trackData.track.source._codec !== 'truehd') {
-		version = 1;
+		// Version 1 is only specified for mono and stereo, and can't represent sample rates of 2^16 and up
+		version = trackData.info.sampleRate < 2 ** 16 && trackData.info.numberOfChannels <= 2 ? 1 : 2;
 	}
 
 	if (version === 0) {
@@ -932,11 +965,11 @@ export const soundSampleDescription = (
 			trackData.track.source._codec === 'truehd'
 				? u32(trackData.info.sampleRate) // TrueHD stores the sample rate as a plain integer
 				: [
-						u16(trackData.info.sampleRate < 2 ** 16 ? trackData.info.sampleRate : 0), // Sample rate (upper)
+						u16(sampleEntrySampleRate < 2 ** 16 ? sampleEntrySampleRate : 0), // Sample rate (upper)
 						u16(0), // Sample rate (lower)
 					],
 		];
-	} else {
+	} else if (version === 1) {
 		const compressionId = isPcmCodec ? 0 : -2;
 
 		contents = [
@@ -964,13 +997,70 @@ export const soundSampleDescription = (
 					],
 			u32(2), // Bytes per sample (constant in FFmpeg)
 		];
+	} else if (version === 2) {
+		let formatSpecificFlags = 0;
+		if (isPcmCodec) {
+			const { dataType, littleEndian } = parsePcmCodec(trackData.track.source._codec as PcmAudioCodec);
+
+			if (dataType !== 'ulaw' && dataType !== 'alaw') {
+				// Linear PCM must use the lpcm format with version 2, which is fully described by these flags
+				compressionType = 'lpcm';
+				configurationBox = null;
+				formatSpecificFlags = (dataType === 'float' ? 1 : 0) // Float
+					| (littleEndian ? 0 : 2) // Big-endian
+					| (dataType === 'signed' ? 4 : 0) // Signed integer
+					| 8; // Packed
+			}
+		}
+
+		contents = [
+			Array(6).fill(0), // Reserved
+			u16(1), // Data reference index
+			u16(version), // Version
+			u16(0), // Revision level
+			u32(0), // Vendor
+			u16(3), // Always 3
+			u16(16), // Always 16
+			i16(-2), // Always -2
+			u16(0), // Always 0
+			u32(0x10000), // Always 65536
+			u32(72), // Size of struct only
+			f64(trackData.info.sampleRate), // Sample rate
+			u32(trackData.info.numberOfChannels), // Number of channels
+			u32(0x7f000000), // Always 0x7f000000
+			isPcmCodec
+				? [
+						u32(sampleSizeInBits), // Constant bits per channel
+						u32(formatSpecificFlags), // Format-specific flags
+						u32(trackData.info.numberOfChannels * sampleSizeInBits / 8), // Constant bytes per audio packet
+						u32(1), // Constant LPCM frames per audio packet
+					]
+				: [
+						u32(0), // Constant bits per channel (variable)
+						u32(0), // Format-specific flags
+						u32(0), // Constant bytes per audio packet (variable)
+						u32(0), // Constant LPCM frames per audio packet (variable)
+					],
+		];
+	} else {
+		assertNever(version);
+		assert(false);
 	}
 
 	return box(compressionType, contents, [
-		audioCodecToConfigurationBox(trackData.track.source._codec, trackData.muxer.isQuickTime)?.(trackData) ?? null,
+		// For ipcm and fpcm, sample rates that don't fit into the sample entry go into their own box
+		(compressionType === 'ipcm' || compressionType === 'fpcm') && trackData.info.sampleRate >= 2 ** 16
+			? srat(trackData)
+			: null,
+		configurationBox,
 		btrt(trackData),
 	]);
 };
+
+/** Sampling Rate Box */
+const srat = (trackData: IsobmffAudioTrackData) => fullBox('srat', 0, 0, [
+	u32(trackData.info.sampleRate), // Sampling rate
+]);
 
 /** MPEG-4 Elementary Stream Descriptor Box. */
 export const esds = (trackData: IsobmffAudioTrackData | IsobmffVideoTrackData) => {
@@ -1034,7 +1124,11 @@ export const esds = (trackData: IsobmffAudioTrackData | IsobmffVideoTrackData) =
 export const wave = (trackData: IsobmffAudioTrackData) => {
 	return box('wave', undefined, [
 		frma(trackData),
-		enda(trackData),
+		trackData.track.source._codec === 'ac3'
+			? dac3(trackData)
+			: trackData.track.source._codec === 'eac3'
+				? dec3(trackData)
+				: enda(trackData),
 		box('\x00\x00\x00\x00'), // NULL tag at the end
 	]);
 };
@@ -1552,13 +1646,17 @@ export const tfdt = (trackData: IsobmffTrackData) => {
 	assert(trackData.currentChunk);
 
 	return fullBox('tfdt', 1, 0, [
-		u64(intoTimescale(trackData.currentChunk.startTimestamp, trackData.timescale)), // Base Media Decode Time
+		// Base Media Decode Time
+		u64(intoTimescale(trackData.currentChunk.samples[0]!.decodeTimestamp, trackData.timescale)),
 	]);
 };
 
 /** Track Run Box: Specifies a run of contiguous samples for a given track. */
 export const trun = (trackData: IsobmffTrackData) => {
 	assert(trackData.currentChunk);
+
+	const dataOffset = trackData.currentChunk.offset! - trackData.currentChunk.moofOffset! || 0;
+	assert(isI32(dataOffset));
 
 	const allSampleDurations = trackData.currentChunk.samples.map(x => x.timescaleUnitsToNextSample);
 	const allSampleSizes = trackData.currentChunk.samples.map(x => x.size);
@@ -1571,7 +1669,8 @@ export const trun = (trackData: IsobmffTrackData) => {
 	const uniqueSampleFlags = new Set(allSampleFlags);
 	const uniqueSampleCompositionTimeOffsets = new Set(allSampleCompositionTimeOffsets);
 
-	const firstSampleFlagsPresent = uniqueSampleFlags.size === 2 && allSampleFlags[0] !== allSampleFlags[1];
+	const firstSampleFlagsPresent = uniqueSampleFlags.size === 2
+		&& allSampleFlags.lastIndexOf(allSampleFlags[0]!) === 0;
 	const sampleDurationPresent = uniqueSampleDurations.size > 1;
 	const sampleSizePresent = uniqueSampleSizes.size > 1;
 	const sampleFlagsPresent = !firstSampleFlagsPresent && uniqueSampleFlags.size > 1;
@@ -1588,7 +1687,7 @@ export const trun = (trackData: IsobmffTrackData) => {
 
 	return fullBox('trun', 1, flags, [
 		u32(trackData.currentChunk.samples.length), // Sample count
-		u32(trackData.currentChunk.offset! - trackData.currentChunk.moofOffset! || 0), // Data offset
+		i32(dataOffset), // Data offset
 		firstSampleFlagsPresent ? u32(allSampleFlags[0]!) : [],
 		trackData.currentChunk.samples.map((_, i) => [
 			sampleDurationPresent ? u32(allSampleDurations[i]!) : [], // Sample duration
@@ -1615,31 +1714,17 @@ export const mfra = (trackDatas: IsobmffTrackData[]) => {
 export const tfra = (trackData: IsobmffTrackData) => {
 	const version = 1; // Using this version allows us to use 64-bit time and offset values
 
-	const entries: NestedNumberArray[] = [];
-	for (const chunk of trackData.finalizedChunks) {
-		const sampleIndex = chunk.samples.findIndex(sample => sample.type === 'key');
-		if (sampleIndex === -1) {
-			// tfra must point to sync samples, so continue here. This should never happen in practice since all
-			// fragments begin with a sync sample for every track anyways.
-			continue;
-		}
-
-		const sample = chunk.samples[sampleIndex]!;
-
-		entries.push([
-			u64(intoTimescale(sample.timestamp, trackData.timescale)), // Time (in presentation time)
-			u64(chunk.moofOffset!), // moof offset
-			u32(chunk.trafIndex! + 1), // traf number
-			u32(1), // trun number
-			u32(sampleIndex + 1), // Sample number
-		]);
-	}
-
 	return fullBox('tfra', version, 0, [
 		u32(trackData.track.id), // Track ID
 		u32(0b111111), // This specifies that traf number, trun number and sample number are 32-bit ints
-		u32(entries.length), // Number of entries
-		entries,
+		u32(trackData.tfraEntries.length), // Number of entries
+		trackData.tfraEntries.map(entry => [
+			u64(intoTimescale(entry.timestamp, trackData.timescale)), // Time (in presentation time)
+			u64(entry.moofOffset), // moof offset
+			u32(entry.trafIndex + 1), // traf number
+			u32(1), // trun number
+			u32(entry.sampleIndex + 1), // Sample number
+		]),
 	]);
 };
 
@@ -1899,7 +1984,7 @@ const generateMetadataPairs = (tags: MetadataTags, isMdta: boolean) => {
 			case 'discNumber': {
 				if (!isMdta) {
 					// Only written for mdir
-					pairs.push({ key: 'disc', value: box('data', [
+					pairs.push({ key: 'disk', value: box('data', [
 						u32(0), // 8 bytes empty
 						u32(0),
 						u16(0), // Empty
@@ -2008,6 +2093,7 @@ const dataStringBoxLong = (value: string) => {
 const videoCodecToBoxName = (codec: VideoCodec, fullCodecString: string, isQuickTime: boolean) => {
 	switch (codec) {
 		case 'avc': return fullCodecString.startsWith('avc3') ? 'avc3' : 'avc1';
+		// Always hvc1, even for hev1 codec strings, since Apple's players refuse to play hev1
 		case 'hevc': return 'hvc1';
 		case 'vp8': return 'vp08';
 		case 'vp9': return 'vp09';
@@ -2032,7 +2118,7 @@ const videoCodecToConfigurationBox = (codec: VideoCodec, isQuickTime: boolean) =
 const audioCodecToBoxName = (codec: AudioCodec, fullCodecString: string, isQuickTime: boolean): string => {
 	switch (codec) {
 		case 'aac': return 'mp4a';
-		case 'mp3': return 'mp4a';
+		case 'mp3': return isQuickTime ? '.mp3' : 'mp4a';
 		case 'opus': return 'Opus';
 		case 'vorbis': return 'mp4a';
 		case 'flac': return 'fLaC';
@@ -2079,12 +2165,12 @@ const audioCodecToBoxName = (codec: AudioCodec, fullCodecString: string, isQuick
 const audioCodecToConfigurationBox = (codec: AudioCodec, isQuickTime: boolean) => {
 	switch (codec) {
 		case 'aac': return esds;
-		case 'mp3': return esds;
+		case 'mp3': return isQuickTime ? null : esds;
 		case 'opus': return dOps;
 		case 'vorbis': return esds;
 		case 'flac': return dfLa;
-		case 'ac3': return dac3;
-		case 'eac3': return dec3;
+		case 'ac3': return isQuickTime ? wave : dac3;
+		case 'eac3': return isQuickTime ? wave : dec3;
 		case 'dts': return ddts;
 		case 'truehd': return dmlp;
 	}

@@ -105,7 +105,10 @@ export class AvFrameVideoSampleResource extends VideoSampleResource {
 	}
 
 	getSquarePixelHeight(): number {
-		if (this.frame.sampleAspectRatio.num > this.frame.sampleAspectRatio.den) {
+		if (
+			this.frame.sampleAspectRatio.num > this.frame.sampleAspectRatio.den
+			|| this.frame.sampleAspectRatio.num === 0 // FFmpeg uses 0:1 for an unknown aspect ratio
+		) {
 			return this.frame.height;
 		} else {
 			return Math.round(this.frame.height * this.frame.sampleAspectRatio.den / this.frame.sampleAspectRatio.num);
@@ -204,7 +207,11 @@ export const copyVideoSampleToAvFrame = async (sample: VideoSample, frame: NodeA
 
 	frame.unref();
 
-	frame.format = fromPixelFormat(sample.format);
+	const widenFrom12To16Bit = sample.format === 'I420AP12'; // Need to widen this because of the missing pixel format
+
+	frame.format = widenFrom12To16Bit
+		? NodeAv.AV_PIX_FMT_YUVA420P16LE
+		: fromPixelFormat(sample.format);
 	frame.width = sample.codedWidth;
 	frame.height = sample.codedHeight;
 	frame.sampleAspectRatio = new NodeAv.Rational(
@@ -229,10 +236,42 @@ export const copyVideoSampleToAvFrame = async (sample: VideoSample, frame: NodeA
 	}
 
 	await sample.copyTo(lastBuffer);
+
+	if (widenFrom12To16Bit) {
+		const values = new Uint16Array(lastBuffer.buffer, lastBuffer.byteOffset, lastBuffer.byteLength / 2);
+		for (let i = 0; i < values.length; i++) {
+			values[i] = (values[i]! << 4) | (values[i]! >> 8);
+		}
+	}
+
 	frame.fromBuffer(lastBuffer);
 
 	return lastBuffer;
 };
+
+const MAX_CHROMA_SUBSAMPLING = 4;
+const UNSUBSAMPLED_PIXEL_FORMATS = [
+	'yuv444p',
+	'yuva444p',
+	'yuv444p10le',
+	'yuva444p10le',
+	'yuv444p12le',
+	'yuva444p12le',
+	'yuv444p16le',
+	'yuva444p16le',
+	'gbrp',
+	'gbrap',
+	'gbrp10le',
+	'gbrap10le',
+	'gbrp12le',
+	'gbrap12le',
+	'gbrp16le',
+	'gbrap16le',
+	'rgba',
+	'bgra',
+	'rgb0',
+	'bgr0',
+].join('|');
 
 export const transformVideoSample = async (
 	sample: VideoSample,
@@ -251,53 +290,96 @@ export const transformVideoSample = async (
 		srcFrame = new NodeAv.Frame();
 		srcFrame.alloc();
 		srcFrameOwned = true;
-
-		await copyVideoSampleToAvFrame(sample, srcFrame, null);
 	}
-
-	// Build the filter chain. Order: square-pixel normalize -> rotate -> flip -> crop -> resize-with-fit.
-	const chain: string[] = [];
-
-	if (sample.squarePixelWidth !== sample.codedWidth || sample.squarePixelHeight !== sample.codedHeight) {
-		chain.push(`scale=${sample.squarePixelWidth}:${sample.squarePixelHeight}`);
-		chain.push('setsar=1');
-	}
-
-	if (description.rotation === 90) {
-		chain.push('transpose=1');
-	} else if (description.rotation === 180) {
-		chain.push('transpose=1,transpose=1');
-	} else if (description.rotation === 270) {
-		chain.push('transpose=2');
-	}
-
-	if (description.flip) {
-		chain.push('hflip');
-	}
-
-	chain.push(`crop=${Math.round(description.crop.width)}:${Math.round(description.crop.height)}`
-		+ `:${Math.round(description.crop.left)}:${Math.round(description.crop.top)}`);
-
-	if (description.fit === 'fill') {
-		chain.push(`scale=${description.width}:${description.height}`);
-	} else if (description.fit === 'contain') {
-		chain.push(`scale=${description.width}:${description.height}:force_original_aspect_ratio=decrease`);
-		chain.push(`pad=${description.width}:${description.height}:(ow-iw)/2:(oh-ih)/2:color=black@0`);
-	} else if (description.fit === 'cover') {
-		chain.push(`scale=${description.width}:${description.height}:force_original_aspect_ratio=increase`);
-		chain.push(`crop=${description.width}:${description.height}`);
-	}
-
-	chain.push('setsar=1');
 
 	const graph = new NodeAv.FilterGraph();
 	graph.alloc();
 
 	try {
+		if (srcFrameOwned) {
+			await copyVideoSampleToAvFrame(sample, srcFrame, null);
+		}
+
+		const formatName = NodeAv.avGetPixFmtName(srcFrame.format as NodeAv.AVPixelFormat);
+		assert(formatName);
+
+		// Build the filter chain. Order: square-pixel normalize -> rotate -> flip -> crop -> resize-with-fit.
+		const chain: string[] = [];
+
+		if (sample.squarePixelWidth !== sample.codedWidth || sample.squarePixelHeight !== sample.codedHeight) {
+			chain.push(`scale=${sample.squarePixelWidth}:${sample.squarePixelHeight}`);
+			chain.push('setsar=1');
+		}
+
+		if (description.rotation === 90) {
+			chain.push('transpose=1');
+		} else if (description.rotation === 180) {
+			chain.push('transpose=1,transpose=1');
+		} else if (description.rotation === 270) {
+			chain.push('transpose=2');
+		}
+
+		if (description.flip) {
+			chain.push('hflip');
+		}
+
+		const cropWidth = Math.round(description.crop.width);
+		const cropHeight = Math.round(description.crop.height);
+
+		// Without exact=1, crop rounds its rectangle to whole chroma samples
+		chain.push(`crop=${cropWidth}:${cropHeight}`
+			+ `:${Math.round(description.crop.left)}:${Math.round(description.crop.top)}:exact=1`);
+
+		const { width, height } = description;
+		if (description.fit === 'fill') {
+			chain.push(`scale=${width}:${height}`);
+		} else if (description.fit === 'contain') {
+			const scaleFactor = Math.min(width / cropWidth, height / cropHeight);
+			const contentWidth = Math.max(1, Math.round(scaleFactor * cropWidth));
+			const contentHeight = Math.max(1, Math.round(scaleFactor * cropHeight));
+			const x = Math.floor((width - contentWidth) / 2);
+			const y = Math.floor((height - contentHeight) / 2);
+			const pad = `pad=${width}:${height}:${x}:${y}:color=black@0`;
+
+			chain.push(`scale=${contentWidth}:${contentHeight}`);
+			const geometry = [width, height, contentWidth, contentHeight, x, y];
+			if (geometry.every(value => value % MAX_CHROMA_SUBSAMPLING === 0)) {
+				chain.push(pad);
+			} else {
+				// pad rounds its sizes and offsets down to whole chroma samples, so pad without chroma subsampling
+				chain.push(`format=${UNSUBSAMPLED_PIXEL_FORMATS}`, pad, `format=${formatName}`);
+			}
+		} else if (description.fit === 'cover') {
+			chain.push(`scale=${width}:${height}:force_original_aspect_ratio=increase`);
+			// Offsets on whole chroma samples keep the chroma aligned with the luma
+			chain.push(`crop=${width}:${height}:'trunc((iw-ow)/2/hsub)*hsub':'trunc((ih-oh)/2/vsub)*vsub':exact=1`);
+		}
+
+		chain.push('setsar=1');
+
+		if (description.alpha === 'discard') {
+			// Premultiplying the color by the alpha paints the frame onto black, after which the alpha plane can go
+			const opaqueFormatName = formatName
+				.replace(/^yuva/, 'yuv')
+				.replace(/^gbrap/, 'gbrp')
+				.replace(/^ya8$/, 'gray')
+				.replace(/^ya16/, 'gray16')
+				.replace(/^(rgb|bgr)a64/, '$148')
+				.replace(/^(rgb|bgr)a/, '$10')
+				.replace(/^a(rgb|bgr)/, '0$1');
+
+			if (opaqueFormatName !== formatName) {
+				assert(NodeAv.avGetPixFmtFromName(opaqueFormatName) !== NodeAv.AV_PIX_FMT_NONE);
+				chain.splice(-1, 0, 'premultiply=inplace=1', `format=${opaqueFormatName}`);
+			}
+		}
+
 		const srcArgs = `video_size=${srcFrame.width}x${srcFrame.height}`
 			+ `:pix_fmt=${srcFrame.format}`
 			+ `:time_base=1/1000000`
-			+ `:pixel_aspect=${sample.pixelAspectRatio.num}/${sample.pixelAspectRatio.den}`;
+			+ `:pixel_aspect=${sample.pixelAspectRatio.num}/${sample.pixelAspectRatio.den}`
+			+ `:colorspace=${srcFrame.colorSpace}`
+			+ `:range=${srcFrame.colorRange}`;
 
 		const bufferSrc = graph.createFilter(NodeAv.Filter.getByName('buffer')!, 'src', srcArgs);
 		const bufferSink = graph.createFilter(NodeAv.Filter.getByName('buffersink')!, 'sink');
@@ -315,7 +397,8 @@ export const transformVideoSample = async (
 		const configRet = await graph.config();
 		NodeAv.FFmpegError.throwIfError(configRet, 'FilterGraph.config');
 
-		const addRet = await bufferSrc.buffersrcAddFrame(srcFrame);
+		// Without KEEP_REF, the graph would take the frame's buffers away from the sample
+		const addRet = await bufferSrc.buffersrcAddFrame(srcFrame, NodeAv.AV_BUFFERSRC_FLAG_KEEP_REF);
 		NodeAv.FFmpegError.throwIfError(addRet, 'buffersrcAddFrame');
 
 		// Flush - we only ever push a single frame through this graph.
@@ -333,6 +416,7 @@ export const transformVideoSample = async (
 			// Baked in by the filter graph:
 			rotation: 0,
 			flip: false,
+			encodeOptions: sample.encodeOptions,
 		});
 	} finally {
 		graph.free();

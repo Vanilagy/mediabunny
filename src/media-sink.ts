@@ -11,6 +11,7 @@ import {
 	addAvcBitstreamRestriction,
 	AvcNalUnitType,
 	concatAvcNalUnits,
+	countShownVideoFrames,
 	deserializeAvcDecoderConfigurationRecord,
 	determineVideoPacketType,
 	extractNalUnitTypeForAvc,
@@ -33,6 +34,7 @@ import {
 	CallSerializer,
 	clamp,
 	colorSpaceIsComplete,
+	createWorker,
 	getInt24,
 	getUint24,
 	insertSorted,
@@ -47,6 +49,7 @@ import {
 	promiseWithResolvers,
 	removeItem,
 	Rotation,
+	roundToDivisor,
 	toAsyncIterator,
 	toDataView,
 	toUint8Array,
@@ -357,9 +360,23 @@ export class EncodedPacketSink {
 		let outOfBandError = null as unknown;
 		let hasOutOfBandError = false;
 
-		const timestamps: number[] = [];
-		// The queue should always be big enough to hold 1 second worth of packets
-		const maxQueueSize = () => Math.max(2, timestamps.length);
+		// Read ahead by about 1 second of media time which smooths over high-latency sources like networks
+		const isQueueFull = () => {
+			if (packetQueue.length >= 128) {
+				return true;
+			} else if (packetQueue.length < 8) {
+				return false;
+			}
+
+			let minTimestamp = Infinity;
+			let maxTimestamp = -Infinity;
+			for (const packet of packetQueue) {
+				minTimestamp = Math.min(minTimestamp, packet.timestamp);
+				maxTimestamp = Math.max(maxTimestamp, packet.timestamp);
+			}
+
+			return maxTimestamp - minTimestamp >= 1;
+		};
 
 		// The following is the "pump" process that keeps pumping packets into the queue
 		(async () => {
@@ -370,7 +387,7 @@ export class EncodedPacketSink {
 					break;
 				}
 
-				if (packetQueue.length > maxQueueSize()) {
+				if (isQueueFull()) {
 					({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
 					await queueDequeue;
 					continue;
@@ -407,13 +424,6 @@ export class EncodedPacketSink {
 						throw outOfBandError;
 					} else if (packetQueue.length > 0) {
 						const value = packetQueue.shift()!;
-						const now = performance.now();
-						timestamps.push(now);
-
-						while (timestamps.length > 0 && now - timestamps[0]! >= 1000) {
-							timestamps.shift();
-						}
-
 						onQueueDequeue();
 
 						return { value, done: false };
@@ -511,6 +521,27 @@ export abstract class BaseMediaSampleSink<
 			metadataOnly: false,
 		};
 
+		const track = this._track;
+		const closeSamples = () => {
+			lastSample?.close();
+			lastSample = null;
+			for (const sample of sampleQueue) {
+				sample.close();
+			}
+			sampleQueue.length = 0;
+		};
+		const terminate = () => {
+			terminated = true;
+			ended = true;
+			onQueueDequeue();
+			onQueueNotEmpty();
+		};
+
+		// Disposal must wake an idle pump even if the consumer never advances the iterator again.
+		if (!track.input._disposed) {
+			track.input._disposeCallbacks.add(terminate);
+		}
+
 		// The following is the "pump" process that keeps pumping packets into the decoder
 		(async () => {
 			decoder = await this._createDecoder((sample) => {
@@ -549,10 +580,11 @@ export abstract class BaseMediaSampleSink<
 					({ promise: queueNotEmpty, resolve: onQueueNotEmpty } = promiseWithResolvers());
 				}
 			}, (error) => {
-				if (!hasOutOfBandError) {
+				if (!terminated) {
 					outOfBandError = error;
 					hasOutOfBandError = true;
-					onQueueNotEmpty();
+					terminate();
+					closeSamples();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -560,11 +592,13 @@ export abstract class BaseMediaSampleSink<
 			const packetSink = this._createPacketSink();
 			const preRollDuration = await this._getPreRollDuration();
 
-			const startPacket = await packetSink.getPacket(startTimestamp, packetRetrievalOptions);
-			const keyPacket = await packetSink.getKeyPacket(
-				(startPacket?.timestamp ?? startTimestamp) - preRollDuration,
+			const { keyPacket: startKeyPacket } = await getTargetAndKeyPacket(
+				packetSink,
+				startTimestamp,
+				preRollDuration,
 				packetRetrievalOptions,
-			) ?? await packetSink.getFirstKeyPacket(packetRetrievalOptions);
+			);
+			const keyPacket = startKeyPacket ?? await packetSink.getFirstKeyPacket(packetRetrievalOptions);
 
 			let currentPacket: EncodedPacket | null = keyPacket;
 
@@ -610,22 +644,19 @@ export abstract class BaseMediaSampleSink<
 			decoderIsFlushed = true;
 			onQueueNotEmpty(); // To unstuck (unstick?) the generator
 		})().catch((error) => {
-			if (!hasOutOfBandError) {
+			if (!terminated) {
 				outOfBandError = error;
 				hasOutOfBandError = true;
-				onQueueNotEmpty();
+				terminate();
+				closeSamples();
 			}
 		}).finally(() => {
+			track.input._disposeCallbacks.delete(terminate);
 			decoder?.close();
-		});
-
-		const track = this._track;
-		const closeSamples = () => {
-			lastSample?.close();
-			for (const sample of sampleQueue) {
-				sample.close();
+			if (track.input._disposed) {
+				closeSamples();
 			}
-		};
+		});
 
 		return {
 			async next() {
@@ -634,17 +665,14 @@ export abstract class BaseMediaSampleSink<
 						// Once next() throws, the consumer will never call return(), so terminate the
 						// iteration here - otherwise, the pump keeps queueing decoded samples that
 						// nothing can ever close.
-						terminated = true;
-						ended = true;
+						terminate();
 						closeSamples();
 						throw new InputDisposedError();
+					} else if (hasOutOfBandError) {
+						hasOutOfBandError = false;
+						throw outOfBandError;
 					} else if (terminated) {
 						return { value: undefined, done: true };
-					} else if (hasOutOfBandError) {
-						terminated = true;
-						ended = true;
-						closeSamples();
-						throw outOfBandError;
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift()!;
 						onQueueDequeue();
@@ -657,15 +685,13 @@ export abstract class BaseMediaSampleSink<
 				}
 			},
 			async return() {
-				terminated = true;
-				ended = true;
-				onQueueDequeue();
-				onQueueNotEmpty();
+				terminate();
 				closeSamples();
 
 				return { value: undefined, done: true };
 			},
 			async throw(error) {
+				await this.return(); // Like a generator function, a throw() ends the iteration
 				throw error;
 			},
 			[Symbol.asyncIterator]() {
@@ -688,6 +714,7 @@ export abstract class BaseMediaSampleSink<
 		let { promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers();
 		let decoderIsFlushed = false;
 		let terminated = false;
+		let { promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers();
 		let decoder: DecoderWrapper<MediaSample> | null = null;
 
 		// This stores errors that are "out of band" in the sense that they didn't occur in the normal flow of this
@@ -725,6 +752,27 @@ export abstract class BaseMediaSampleSink<
 			metadataOnly: false,
 		};
 
+		const track = this._track;
+		const closeSamples = () => {
+			heldSample?.close();
+			heldSample = null;
+			for (const sample of sampleQueue) {
+				sample?.close();
+			}
+			sampleQueue.length = 0;
+		};
+		const terminate = () => {
+			terminated = true;
+			onTerminated();
+			onQueueDequeue();
+			onQueueNotEmpty();
+		};
+
+		// Disposal must wake an idle pump even if the consumer never advances the iterator again.
+		if (!track.input._disposed) {
+			track.input._disposeCallbacks.add(terminate);
+		}
+
 		// The following is the "pump" process that keeps pumping packets into the decoder
 		(async () => {
 			decoder = await this._createDecoder((sample) => {
@@ -748,10 +796,11 @@ export abstract class BaseMediaSampleSink<
 				emitHeldSample(heldSampleUses);
 				heldSample = sample;
 			}, (error) => {
-				if (!hasOutOfBandError) {
+				if (!terminated) {
 					outOfBandError = error;
 					hasOutOfBandError = true;
-					onQueueNotEmpty();
+					terminate();
+					closeSamples();
 				}
 			});
 			decoder.onDequeue = () => onQueueDequeue();
@@ -773,12 +822,8 @@ export abstract class BaseMediaSampleSink<
 
 				// Continue where we left off, or start at the current key packet
 				let currentPacket = lastDecodedPacket;
-				if (!currentPacket) {
-					currentPacket = lastKeyPacket;
-					decoder.decode(currentPacket);
-				}
 
-				while (currentPacket.sequenceNumber < maxSequenceNumber) {
+				while (!currentPacket || currentPacket.sequenceNumber < maxSequenceNumber) {
 					while (sampleQueue.length + decoder.getDecodeQueueSize() >= MAX_QUEUE_SIZE && !terminated) {
 						({ promise: queueDequeue, resolve: onQueueDequeue } = promiseWithResolvers());
 						await queueDequeue;
@@ -788,7 +833,9 @@ export abstract class BaseMediaSampleSink<
 						break;
 					}
 
-					const nextPacket = await packetSink.getNextPacket(currentPacket, retrievalOptions);
+					const nextPacket = currentPacket
+						? await packetSink.getNextPacket(currentPacket, retrievalOptions)
+						: lastKeyPacket;
 					if (!nextPacket) {
 						throw new Error('Internal error: couldn\'t get next packet when one was expected.');
 					}
@@ -809,62 +856,83 @@ export abstract class BaseMediaSampleSink<
 				timestampsOfInterest.length = 0;
 			};
 
-			for await (const timestamp of timestampIterator) {
-				validateTimestamp(timestamp);
+			try {
+				while (true) {
+					// The timestamps may take arbitrarily long to come in, so stop waiting on them once terminated
+					const nextTimestamp = timestampIterator.next();
+					nextTimestamp.catch(() => {}); // It may lose the race and reject later on
+					const result = await Promise.race([nextTimestamp, terminatedPromise]);
 
-				if (terminated || this._track.input._disposed) {
-					break;
-				}
+					// Promise.race attaches listeners to every subpromise, so if this promise were singular
+					// (long-lived), we'd slowly be leaking memory until the whole thing is closed.
+					({ promise: terminatedPromise, resolve: onTerminated } = promiseWithResolvers());
 
-				const targetPacket = await packetSink.getPacket(timestamp, retrievalOptions);
-				let keyPacket = targetPacket && await packetSink.getKeyPacket(
-					targetPacket.timestamp - preRollDuration,
-					retrievalOptions,
-				);
-				if (targetPacket && !keyPacket) {
-					// The track doesn't reach back far enough for the full pre-roll, so this is the best we can do
-					const firstKeyPacket = await packetSink.getFirstKeyPacket(retrievalOptions);
-					if (firstKeyPacket && firstKeyPacket.timestamp <= targetPacket.timestamp) {
-						keyPacket = firstKeyPacket;
-					}
-				}
-
-				if (!targetPacket || !keyPacket) {
-					if (lastPacket) {
-						await flushDecoder();
+					if (!result || result.done) {
+						break;
 					}
 
-					pushToQueue(null);
-					lastPacket = null;
-					continue;
-				}
+					const timestamp = result.value;
+					validateTimestamp(timestamp);
 
-				// Keep extending the current batch as long as it reaches the key packet anyway (always the case for an
-				// unchanged key packet), so that consecutive timestamps don't redo their pre-roll. Otherwise, or if
-				// we're going back in time, start a new batch at the key packet. The query timestamps within a batch
-				// must not decrease, since the sample matching relies on that.
-				if (
-					!lastPacket
-					|| keyPacket.sequenceNumber > maxSequenceNumber + 1
-					|| timestamp < lastTimestamp
-				) {
-					if (lastPacket) {
-						await flushDecoder(); // Always flush here, improves decoder compatibility
+					if (terminated || this._track.input._disposed) {
+						break;
 					}
 
-					lastKeyPacket = keyPacket;
-					lastDecodedPacket = null;
-					maxSequenceNumber = -1;
+					const lookup = await getTargetAndKeyPacket(
+						packetSink,
+						timestamp,
+						preRollDuration,
+						retrievalOptions,
+					);
+					const targetPacket = lookup.targetPacket;
+					let keyPacket = lookup.keyPacket;
+					if (targetPacket && !keyPacket) {
+						// The track doesn't reach back far enough for the full pre-roll, so this is the best we can do
+						const firstKeyPacket = await packetSink.getFirstKeyPacket(retrievalOptions);
+						if (firstKeyPacket && firstKeyPacket.timestamp <= targetPacket.timestamp) {
+							keyPacket = firstKeyPacket;
+						}
+					}
+
+					if (!targetPacket || !keyPacket) {
+						if (lastPacket) {
+							await flushDecoder();
+						}
+
+						pushToQueue(null);
+						lastPacket = null;
+						continue;
+					}
+
+					// Keep extending the current batch as long as it reaches the key packet anyway (always the case for
+					// an unchanged key packet), so that consecutive timestamps don't redo their pre-roll. Otherwise, or
+					// if we're going back in time, start a new batch at the key packet. The query timestamps within a
+					// batch must not decrease, since the sample matching relies on that.
+					if (
+						!lastPacket
+						|| keyPacket.sequenceNumber > maxSequenceNumber + 1
+						|| timestamp < lastTimestamp
+					) {
+						if (lastPacket) {
+							await flushDecoder(); // Always flush here, improves decoder compatibility
+						}
+
+						lastKeyPacket = keyPacket;
+						lastDecodedPacket = null;
+						maxSequenceNumber = -1;
+					}
+
+					timestampsOfInterest.push(timestamp);
+					maxSequenceNumber = Math.max(targetPacket.sequenceNumber, maxSequenceNumber);
+
+					lastPacket = targetPacket;
+					lastTimestamp = timestamp;
+
+					// Decode right away so that samples come out while the timestamps are still coming in
+					await decodePackets();
 				}
-
-				timestampsOfInterest.push(timestamp);
-				maxSequenceNumber = Math.max(targetPacket.sequenceNumber, maxSequenceNumber);
-
-				lastPacket = targetPacket;
-				lastTimestamp = timestamp;
-
-				// Decode right away so that samples come out while the timestamps are still coming in
-				await decodePackets();
+			} finally {
+				timestampIterator.return().catch(() => {});
 			}
 
 			if (!terminated && !this._track.input._disposed) {
@@ -874,23 +942,19 @@ export abstract class BaseMediaSampleSink<
 			decoderIsFlushed = true;
 			onQueueNotEmpty(); // To unstuck the generator
 		})().catch((error) => {
-			if (!hasOutOfBandError) {
+			if (!terminated) {
 				outOfBandError = error;
 				hasOutOfBandError = true;
-				onQueueNotEmpty();
+				terminate();
+				closeSamples();
 			}
 		}).finally(() => {
+			track.input._disposeCallbacks.delete(terminate);
 			decoder?.close();
-		});
-
-		const track = this._track;
-		const closeSamples = () => {
-			heldSample?.close();
-			heldSample = null;
-			for (const sample of sampleQueue) {
-				sample?.close();
+			if (track.input._disposed) {
+				closeSamples();
 			}
-		};
+		});
 
 		return {
 			async next() {
@@ -899,15 +963,14 @@ export abstract class BaseMediaSampleSink<
 						// Once next() throws, the consumer will never call return(), so terminate the
 						// iteration here - otherwise, the pump keeps queueing decoded samples that
 						// nothing can ever close.
-						terminated = true;
+						terminate();
 						closeSamples();
 						throw new InputDisposedError();
+					} else if (hasOutOfBandError) {
+						hasOutOfBandError = false;
+						throw outOfBandError;
 					} else if (terminated) {
 						return { value: undefined, done: true };
-					} else if (hasOutOfBandError) {
-						terminated = true;
-						closeSamples();
-						throw outOfBandError;
 					} else if (sampleQueue.length > 0) {
 						const value = sampleQueue.shift();
 						assert(value !== undefined);
@@ -921,14 +984,13 @@ export abstract class BaseMediaSampleSink<
 				}
 			},
 			async return() {
-				terminated = true;
-				onQueueDequeue();
-				onQueueNotEmpty();
+				terminate();
 				closeSamples();
 
 				return { value: undefined, done: true };
 			},
 			async throw(error) {
+				await this.return();
 				throw error;
 			},
 			[Symbol.asyncIterator]() {
@@ -937,6 +999,32 @@ export abstract class BaseMediaSampleSink<
 		};
 	}
 }
+
+const getTargetAndKeyPacket = async (
+	packetSink: EncodedPacketSink,
+	timestamp: number,
+	preRollDuration: number,
+	options: PacketRetrievalOptions,
+) => {
+	// We look these up at the same time to avoid a serial dependency
+	const [targetPacket, keyPacket] = await Promise.all([
+		packetSink.getPacket(timestamp, options),
+		packetSink.getKeyPacket(timestamp - preRollDuration, options),
+	]);
+
+	if (targetPacket && keyPacket && keyPacket.timestamp > targetPacket.timestamp - preRollDuration) {
+		// It doesn't cover the target's full pre-roll, so look it up again properly
+		return {
+			targetPacket,
+			keyPacket: await packetSink.getKeyPacket(targetPacket.timestamp - preRollDuration, options),
+		};
+	}
+
+	return {
+		targetPacket,
+		keyPacket,
+	};
+};
 
 class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 	decoder: VideoDecoder | null = null;
@@ -1023,27 +1111,33 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 						toUint8Array(this.decoderConfig.description),
 					);
 					if (record && record.sequenceParameterSets.length > 0) {
-						const sps = parseAvcSps(record.sequenceParameterSets[0]!);
-						if (sps) {
-							if (sps.frameMbsOnlyFlag === 0) {
-								// Chromium has/had a bug with playing interlaced AVC
-								// (https://issues.chromium.org/issues/456919096) which can be worked around by
-								// requesting that software decoding be used. So, here we peek into the AVC description,
-								// if present, and switch to software decoding if we find interlaced content.
-								this.decoderConfig = {
-									...this.decoderConfig,
-									hardwareAcceleration: 'prefer-software',
-								};
-							}
+						const firstSps = parseAvcSps(record.sequenceParameterSets[0]!);
+						if (firstSps && firstSps.frameMbsOnlyFlag === 0) {
+							// Chromium has/had a bug with playing interlaced AVC
+							// (https://issues.chromium.org/issues/456919096) which can be worked around by
+							// requesting that software decoding be used. So, here we peek into the AVC description,
+							// if present, and switch to software decoding if we find interlaced content.
+							this.decoderConfig = {
+								...this.decoderConfig,
+								hardwareAcceleration: 'prefer-software',
+							};
+						}
 
-							if (sps.maxDecFrameBuffering !== 0 && sps.bitstreamRestrictionFlag !== 1) {
-								// Modify the SPS to fix potential loss of B frames
-								record.sequenceParameterSets[0] = addAvcBitstreamRestriction(sps);
-								this.decoderConfig = {
-									...this.decoderConfig,
-									description: serializeAvcDecoderConfigurationRecord(record),
-								};
+						// Modify the SPSs to fix potential loss of B frames
+						let recordModified = false;
+						for (let i = 0; i < record.sequenceParameterSets.length; i++) {
+							const sps = parseAvcSps(record.sequenceParameterSets[i]!);
+							if (sps && sps.maxDecFrameBuffering !== 0 && sps.bitstreamRestrictionFlag !== 1) {
+								record.sequenceParameterSets[i] = addAvcBitstreamRestriction(sps);
+								recordModified = true;
 							}
+						}
+
+						if (recordModified) {
+							this.decoderConfig = {
+								...this.decoderConfig,
+								description: serializeAvcDecoderConfigurationRecord(record),
+							};
 						}
 					}
 				}
@@ -1098,7 +1192,7 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 			return Math.max(
 				this.decoder.decodeQueueSize,
 				this.alphaDecoder?.decodeQueueSize ?? 0,
-			);
+			) + this.finalSamples.length;
 		}
 	}
 
@@ -1124,62 +1218,18 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 			assert(this.decoder);
 
 			if (!isWebKit()) {
-				insertSorted(this.inputTimestamps, packet.timestamp, x => x);
+				// It is important that we don't add timestamps for packets that won't produce a frame. If we did, it
+				// would offset everything. See https://github.com/Vanilagy/mediabunny/issues/642.
+				const shownFrameCount = countShownVideoFrames(this.codec, packet.data);
+				for (let i = 0; i < shownFrameCount; i++) {
+					insertSorted(this.inputTimestamps, packet.timestamp, x => x);
+				}
 			}
 
 			if (isChromium() && this.currentPacketIndex === 0) {
-				if (this.codec === 'avc') {
-					// Workaround for https://issues.chromium.org/issues/470109459
-					const filteredNalUnits: Uint8Array[] = [];
-					let hasFrameData = false;
-
-					for (const loc of iterateAvcNalUnits(packet.data, this.decoderConfig)) {
-						const type = extractNalUnitTypeForAvc(packet.data[loc.offset]!);
-						hasFrameData ||= type >= 1 && type <= 5;
-
-						if (type === AvcNalUnitType.AUD) {
-							if (hasFrameData) {
-								// Already has actual frame data, so treat an AUD as simply the end of the packet
-								break;
-							} else {
-								// If packets contain an AUD and have NALUs before it, this trips up Chromium's key
-								// frame detector. Clear the NALUs if an AUD is encountered.
-								// https://github.com/Vanilagy/mediabunny/issues/396
-								filteredNalUnits.length = 0;
-							}
-						}
-
-						// These trip up Chromium's key frame detection, so let's strip them
-						if (!(type >= 20 && type <= 31)) {
-							filteredNalUnits.push(packet.data.subarray(loc.offset, loc.offset + loc.length));
-						}
-					}
-
-					if (!this.decoderConfig.description) {
-						// Do SPS fixups if necessary
-						for (let i = 0; i < filteredNalUnits.length; i++) {
-							const nalUnit = filteredNalUnits[i]!;
-							if (extractNalUnitTypeForAvc(nalUnit[0]!) !== AvcNalUnitType.SPS) {
-								continue;
-							}
-
-							const sps = parseAvcSps(nalUnit);
-							if (sps && sps.maxDecFrameBuffering !== 0 && sps.bitstreamRestrictionFlag !== 1) {
-								filteredNalUnits[i] = addAvcBitstreamRestriction(sps);
-							}
-
-							break;
-						}
-					}
-
-					const newData = concatAvcNalUnits(filteredNalUnits, this.decoderConfig);
-					packet = new EncodedPacket(newData, packet.type, packet.timestamp, packet.duration);
-				} else if (this.codec === 'hevc') {
-					// Workaround for https://issues.chromium.org/issues/507611247
-					const sanitizedData = sanitizeHevcPacketForChromium(packet.data, this.decoderConfig);
-					if (sanitizedData) {
-						packet = new EncodedPacket(sanitizedData, packet.type, packet.timestamp, packet.duration);
-					}
+				const fixedData = this.fixFirstPacketDataForChromium(packet.data);
+				if (fixedData) {
+					packet = packet.clone({ data: fixedData });
 				}
 			}
 
@@ -1286,11 +1336,76 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 				this.alphaRaslSkipped = true;
 			}
 
+			// The alpha decoder is a decoder of its own, so its first packet needs the same treatment
+			if (isChromium() && this.currentAlphaPacketIndex === 0) {
+				const fixedData = this.fixFirstPacketDataForChromium(packet.sideData.alpha);
+				if (fixedData) {
+					packet = packet.clone({
+						sideData: {
+							...packet.sideData,
+							alpha: fixedData,
+						},
+					});
+				}
+			}
+
 			this.currentAlphaPacketIndex++;
 			this.alphaDecoder.decode(packet.alphaToEncodedVideoChunk(type ?? packet.type));
 			this.alphaDecoderQueueSize++;
 		} else {
 			this.pushNullAlphaFrame();
+		}
+	}
+
+	fixFirstPacketDataForChromium(data: Uint8Array) {
+		if (this.codec === 'avc') {
+			// Workaround for https://issues.chromium.org/issues/470109459
+			const filteredNalUnits: Uint8Array[] = [];
+			let hasFrameData = false;
+
+			for (const loc of iterateAvcNalUnits(data, this.decoderConfig)) {
+				const type = extractNalUnitTypeForAvc(data[loc.offset]!);
+				hasFrameData ||= type >= 1 && type <= 5;
+
+				if (type === AvcNalUnitType.AUD) {
+					if (hasFrameData) {
+						// Already has actual frame data, so treat an AUD as simply the end of the packet
+						break;
+					} else {
+						// If packets contain an AUD and have NALUs before it, this trips up Chromium's key frame
+						// detector. Clear the NALUs if an AUD is encountered.
+						// https://github.com/Vanilagy/mediabunny/issues/396
+						filteredNalUnits.length = 0;
+					}
+				}
+
+				// These trip up Chromium's key frame detection, so let's strip them
+				if (!(type >= 20 && type <= 31)) {
+					filteredNalUnits.push(data.subarray(loc.offset, loc.offset + loc.length));
+				}
+			}
+
+			if (!this.decoderConfig.description) {
+				// Do SPS fixups if necessary
+				for (let i = 0; i < filteredNalUnits.length; i++) {
+					const nalUnit = filteredNalUnits[i]!;
+					if (extractNalUnitTypeForAvc(nalUnit[0]!) !== AvcNalUnitType.SPS) {
+						continue;
+					}
+
+					const sps = parseAvcSps(nalUnit);
+					if (sps && sps.maxDecFrameBuffering !== 0 && sps.bitstreamRestrictionFlag !== 1) {
+						filteredNalUnits[i] = addAvcBitstreamRestriction(sps);
+					}
+				}
+			}
+
+			return concatAvcNalUnits(filteredNalUnits, this.decoderConfig);
+		} else if (this.codec === 'hevc') {
+			// Workaround for https://issues.chromium.org/issues/507611247
+			return sanitizeHevcPacketForChromium(data, this.decoderConfig);
+		} else {
+			return null;
 		}
 	}
 
@@ -1395,6 +1510,12 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 			}
 		} catch (error) {
 			removeItem(this.finalSamples, result);
+
+			// Samples that finished merging after this one were waiting on it and would be stuck forever otherwise
+			while (this.finalSamples.length > 0 && this.finalSamples[0]!.sample !== null) {
+				this.finalSamples.shift()!.sample!.close();
+			}
+
 			this.onError(error);
 		} finally {
 			removeItem(this.mergeAlphaPromises, resolver.promise);
@@ -1470,6 +1591,8 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 			this.flushing = false;
 			await Promise.all(this.mergeAlphaPromises);
 
+			this.inputTimestamps.length = 0;
+
 			this.colorQueue.forEach(x => x.close());
 			this.colorQueue.length = 0;
 			this.alphaQueue.forEach(x => x?.close());
@@ -1497,7 +1620,8 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 
 	close() {
 		if (this.customDecoder) {
-			void this.customDecoderCallSerializer.call(() => this.customDecoder!.close());
+			void this.customDecoderCallSerializer.call(() => this.customDecoder!.close())
+				.catch(error => this.onError(error));
 		} else {
 			assert(this.decoder);
 
@@ -1523,8 +1647,6 @@ class VideoDecoderWrapper extends DecoderWrapper<VideoSample> {
 	}
 }
 
-let mergerWorkerUrl: string | null = null;
-
 /** Utility class that merges together color and alpha information on the CPU in a pool of workers. */
 export class ColorAlphaMerger {
 	private workers: Worker[] = [];
@@ -1534,22 +1656,18 @@ export class ColorAlphaMerger {
 
 	merge(color: VideoFrame, alpha: VideoFrame): Promise<VideoFrame> {
 		if (this.workers.length === 0) {
-			if (!mergerWorkerUrl) {
-				const blob = new Blob(
-					[`(${colorAlphaMergerWorkerCode.toString()})()`],
-					{ type: 'application/javascript' },
-				);
-				mergerWorkerUrl = URL.createObjectURL(blob);
-			}
-
 			const poolSize = clamp(navigator.hardwareConcurrency, 1, 4);
 			for (let i = 0; i < poolSize; i++) {
-				const worker = new Worker(mergerWorkerUrl);
+				const worker = createWorker('color-alpha-merger', colorAlphaMergerWorkerCode);
 
 				worker.addEventListener('message', (event: MessageEvent<ColorAlphaMergerWorkerResponse>) => {
 					const data = event.data;
 					const pending = this.pendingRequests.get(data.id);
 					if (!pending) {
+						if ('frame' in data) {
+							data.frame.close(); // So it's still closed
+						}
+
 						return;
 					}
 					this.pendingRequests.delete(data.id);
@@ -1609,7 +1727,7 @@ type ColorAlphaMergerWorkerResponse =
 	| { id: number; frame: VideoFrame }
 	| { id: number; error: string };
 
-const colorAlphaMergerWorkerCode = () => {
+export const colorAlphaMergerWorkerCode = () => {
 	// These buffers are reused across frames as long as the size matches, since consecutive frames usually share
 	// dimensions
 	let cpuAlphaBuffer: Uint8Array | null = null;
@@ -1692,6 +1810,9 @@ const colorAlphaMergerWorkerCode = () => {
 			format: outputFormat,
 			codedWidth: width,
 			codedHeight: height,
+			displayWidth: color.displayWidth,
+			displayHeight: color.displayHeight,
+			colorSpace: color.colorSpace.toJSON(),
 			timestamp: color.timestamp,
 			duration: color.duration ?? undefined,
 			transfer: [output.buffer],
@@ -1750,6 +1871,9 @@ const colorAlphaMergerWorkerCode = () => {
 			format: outputFormat,
 			codedWidth: width,
 			codedHeight: height,
+			displayWidth: color.displayWidth,
+			displayHeight: color.displayHeight,
+			colorSpace: color.colorSpace.toJSON(),
 			timestamp: color.timestamp,
 			duration: color.duration ?? undefined,
 			transfer: [output.buffer],
@@ -1797,6 +1921,9 @@ const colorAlphaMergerWorkerCode = () => {
 			format: 'I420A',
 			codedWidth: width,
 			codedHeight: height,
+			displayWidth: color.displayWidth,
+			displayHeight: color.displayHeight,
+			colorSpace: color.colorSpace.toJSON(),
 			timestamp: color.timestamp,
 			duration: color.duration ?? undefined,
 			transfer: [output.buffer],
@@ -2205,55 +2332,58 @@ export class CanvasSink {
 	}
 
 	/** @internal */
-	_videoSampleToWrappedCanvas(sample: VideoSample): WrappedCanvas {
-		const width = this._width;
-		const height = this._height;
-		let canvas = this._canvasPool[this._nextCanvasIndex];
-		let canvasIsNew = false;
+	async _videoSampleToWrappedCanvas(sample: VideoSample): Promise<WrappedCanvas> {
+		try {
+			await this._ensureInit();
 
-		if (!canvas) {
-			if (typeof document !== 'undefined') {
-				// Prefer an HTMLCanvasElement
-				canvas = document.createElement('canvas');
-				canvas.width = width;
-				canvas.height = height;
-			} else {
-				canvas = new OffscreenCanvas(width, height);
+			const width = this._width;
+			const height = this._height;
+			let canvas = this._canvasPool[this._nextCanvasIndex];
+			let canvasIsNew = false;
+
+			if (!canvas) {
+				if (typeof document !== 'undefined') {
+					// Prefer an HTMLCanvasElement
+					canvas = document.createElement('canvas');
+					canvas.width = width;
+					canvas.height = height;
+				} else {
+					canvas = new OffscreenCanvas(width, height);
+				}
+
+				if (this._canvasPool.length > 0) {
+					this._canvasPool[this._nextCanvasIndex] = canvas;
+				}
+
+				canvasIsNew = true;
 			}
 
 			if (this._canvasPool.length > 0) {
-				this._canvasPool[this._nextCanvasIndex] = canvas;
+				this._nextCanvasIndex = (this._nextCanvasIndex + 1) % this._canvasPool.length;
 			}
 
-			canvasIsNew = true;
+			const context = canvas.getContext('2d', {
+				alpha: this._alpha || isFirefox(), // Firefox has VideoFrame glitches with opaque canvases
+			}) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+			assert(context);
+
+			sample._drawWithFitAndMipmapping(canvas, context, {
+				fit: this._fit,
+				rotation: this._rotation,
+				flip: this._flip,
+				crop: this._crop,
+				targetIsFresh: canvasIsNew,
+				fillBlack: !this._alpha && isFirefox(),
+			});
+
+			return {
+				canvas,
+				timestamp: sample.timestamp,
+				duration: sample.duration,
+			};
+		} finally {
+			sample.close();
 		}
-
-		if (this._canvasPool.length > 0) {
-			this._nextCanvasIndex = (this._nextCanvasIndex + 1) % this._canvasPool.length;
-		}
-
-		const context = canvas.getContext('2d', {
-			alpha: this._alpha || isFirefox(), // Firefox has VideoFrame glitches with opaque canvases
-		}) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-		assert(context);
-
-		sample._drawWithFitAndMipmapping(canvas, context, {
-			fit: this._fit,
-			rotation: this._rotation,
-			flip: this._flip,
-			crop: this._crop,
-			targetIsFresh: canvasIsNew,
-			fillBlack: !this._alpha && isFirefox(),
-		});
-
-		const result = {
-			canvas,
-			timestamp: sample.timestamp,
-			duration: sample.duration,
-		};
-
-		sample.close();
-		return result;
 	}
 
 	/**
@@ -2280,9 +2410,8 @@ export class CanvasSink {
 	 * @param endTimestamp - The timestamp in seconds at which to stop yielding canvases (exclusive).
 	 * @param options - Options used for the underlying packet retrieval.
 	 */
-	async* canvases(startTimestamp?: number, endTimestamp?: number, options?: PacketRetrievalOptions) {
-		await this._ensureInit();
-		yield* mapAsyncGenerator(
+	canvases(startTimestamp?: number, endTimestamp?: number, options?: PacketRetrievalOptions) {
+		return mapAsyncGenerator(
 			this._videoSampleSink.samples(startTimestamp, endTimestamp, options),
 			sample => this._videoSampleToWrappedCanvas(sample),
 		);
@@ -2300,9 +2429,8 @@ export class CanvasSink {
 	 * @param timestamps - An iterable or async iterable of timestamps in seconds.
 	 * @param options - Options used for the underlying packet retrieval.
 	 */
-	async* canvasesAtTimestamps(timestamps: AnyIterable<number>, options?: PacketRetrievalOptions) {
-		await this._ensureInit();
-		yield* mapAsyncGenerator(
+	canvasesAtTimestamps(timestamps: AnyIterable<number>, options?: PacketRetrievalOptions) {
+		return mapAsyncGenerator(
 			this._videoSampleSink.samplesAtTimestamps(timestamps, options),
 			sample => sample && this._videoSampleToWrappedCanvas(sample),
 		);
@@ -2322,6 +2450,10 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 	// Chromium does not respect negative packet timestamps, so we must do the fixin' ourselves
 	expectedFirstTimestamp: number | null = null;
 	timestampOffset = 0;
+	// Index of the packet, since the last flush, whose timestamp the first decoded audio sample has
+	referencePacketIndex: number;
+	packetsSinceFlush = 0;
+	inputTimestampShift = 0;
 
 	constructor(
 		onSample: (sample: AudioSample) => unknown,
@@ -2331,12 +2463,22 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 	) {
 		super(onSample, onError);
 
+		// A Vorbis decoder outputs nada for the first packet it receives
+		this.referencePacketIndex = codec === 'vorbis' ? 1 : 0;
+
 		// WebCodecs impls discards the preskip (correct) but doesn't advance the timestamp (incorrect)
 		const opusPreSkip = codec === 'opus' && decoderConfig.description
 			? parseOpusIdentificationHeader(toUint8Array(decoderConfig.description)).preSkip / OPUS_SAMPLE_RATE
 			: 0;
 
 		const sampleHandler = (sample: AudioSample) => {
+			if (sample.numberOfFrames === 0) {
+				// We skip zero-data (empty) AudioSamples. These are sometimes emitted, for example, by Firefox when it
+				// decodes Vorbis (at the start). Skip them before they can anchor the timestamp offset.
+				sample.close();
+				return;
+			}
+
 			let sampleTimestamp = sample.timestamp;
 
 			if (this.expectedFirstTimestamp !== null && this.currentTimestamp === null) {
@@ -2355,13 +2497,6 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 
 			const preciseTimestamp = this.currentTimestamp;
 			this.currentTimestamp += sample.duration;
-
-			if (sample.numberOfFrames === 0) {
-				// We skip zero-data (empty) AudioSamples. These are sometimes emitted, for example, by Firefox when it
-				// decodes Vorbis (at the start).
-				sample.close();
-				return;
-			}
 
 			// Round the timestamp to the sample rate
 			const sampleRate = decoderConfig.sampleRate;
@@ -2439,8 +2574,19 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		} else {
 			assert(this.decoder);
 
-			this.expectedFirstTimestamp ??= packet.timestamp;
-			this.decoder.decode(packet.toEncodedAudioChunk());
+			if (this.packetsSinceFlush === 0) {
+				this.inputTimestampShift = -packet.timestamp;
+			}
+			if (this.packetsSinceFlush === this.referencePacketIndex) {
+				this.expectedFirstTimestamp = packet.timestamp;
+			}
+			this.packetsSinceFlush++;
+
+			// Some decoders mishandle negative or otherwise unusual timestamps, so we always feed them a stream that
+			// starts at zero. Their output gets rebased onto expectedFirstTimestamp anyway.
+			// See https://github.com/Vanilagy/mediabunny/issues/653
+			const shiftedPacket = packet.clone({ timestamp: packet.timestamp + this.inputTimestampShift });
+			this.decoder.decode(shiftedPacket.toEncodedAudioChunk());
 		}
 	}
 
@@ -2454,12 +2600,15 @@ class AudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 
 		this.currentTimestamp = null;
 		this.expectedFirstTimestamp = null;
+		this.packetsSinceFlush = 0;
+		this.inputTimestampShift = 0;
 		this.timestampOffset = 0;
 	}
 
 	close() {
 		if (this.customDecoder) {
-			void this.customDecoderCallSerializer.call(() => this.customDecoder!.close());
+			void this.customDecoderCallSerializer.call(() => this.customDecoder!.close())
+				.catch(error => this.onError(error));
 		} else {
 			assert(this.decoder);
 
@@ -2615,6 +2764,10 @@ class PcmAudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		const numberOfFrames = Math.floor(
 			packet.byteLength / this.decoderConfig.numberOfChannels / this.inputSampleSize,
 		);
+		if (numberOfFrames === 0) {
+			// Skip empty samples, just like the regular decoder does
+			return;
+		}
 
 		const outputBufferSize = numberOfFrames * this.decoderConfig.numberOfChannels * this.outputSampleSize;
 		const outputBuffer = new ArrayBuffer(outputBufferSize);
@@ -2637,20 +2790,22 @@ class PcmAudioDecoderWrapper extends DecoderWrapper<AudioSample> {
 		const preciseTimestamp = this.currentTimestamp;
 		this.currentTimestamp += preciseDuration;
 
+		const sampleRate = this.decoderConfig.sampleRate;
 		const audioSample = new AudioSample({
 			format: this.outputFormat,
 			data: outputBuffer,
 			numberOfChannels: this.decoderConfig.numberOfChannels,
-			sampleRate: this.decoderConfig.sampleRate,
+			sampleRate,
 			numberOfFrames,
-			timestamp: preciseTimestamp,
+			timestamp: roundToDivisor(preciseTimestamp, sampleRate),
+			_doNotCopy: true,
 		});
 
 		this.onSample(audioSample);
 	}
 
 	async flush() {
-		// Do nothing
+		this.currentTimestamp = null;
 	}
 
 	close() {
@@ -2800,14 +2955,15 @@ export class AudioBufferSink {
 
 	/** @internal */
 	_audioSampleToWrappedArrayBuffer(sample: AudioSample): WrappedAudioBuffer {
-		const result: WrappedAudioBuffer = {
-			buffer: sample.toAudioBuffer(),
-			timestamp: sample.timestamp,
-			duration: sample.duration,
-		};
-
-		sample.close();
-		return result;
+		try {
+			return {
+				buffer: sample.toAudioBuffer(),
+				timestamp: sample.timestamp,
+				duration: sample.duration,
+			};
+		} finally {
+			sample.close();
+		}
 	}
 
 	/**

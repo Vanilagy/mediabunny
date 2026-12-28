@@ -45,6 +45,10 @@ which is generally more permissive but is not supported in Safari (of course).
 
 If you cannot enable cross-origin isolation, `@mediabunny/prores` will fall back to a slower multithreading algorithm.
 
+### Content Security Policy
+
+If your Content Security Policy doesn't allow `blob:` workers, see [TurboRes's Content Security Policy section](https://github.com/Vanilagy/turbores#content-security-policy) for a workaround.
+
 ## Usage
 
 ```ts
@@ -53,3 +57,10 @@ import { registerProresDecoder } from '@mediabunny/prores';
 registerProresDecoder();
 ```
 That's it - Mediabunny now uses the registered ProRes decoder automatically.
+
+---
+
+By default, decoded samples are backed by a `VideoFrame` where available, which is fastest for drawing them to a canvas but limits the output to the pixel formats the browser's `VideoFrame` supports. If you mainly read the pixel data via `copyTo()` instead, disable this to always get the source's native pixel format:
+```ts
+registerProresDecoder({ preferVideoFrameBacking: false });
+```

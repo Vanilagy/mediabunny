@@ -28,6 +28,14 @@ Alternatively, directly include them using a script tag:
 
 This will expose the global objects `Mediabunny` and `MediabunnyDts`. Use `mediabunny-dts.d.ts` to provide types for these globals. You can download the built distribution files from the [releases page](https://github.com/Vanilagy/mediabunny/releases).
 
+### Content Security Policy
+
+The decoder and encoder run in a Web Worker, which by default is created from a `blob:` URL. If your Content Security Policy doesn't allow that, host `mediabunny-dts.worker.js` yourself and point the extension to it before decoding or encoding starts:
+```js
+globalThis[Symbol.for('@mediabunny/dts:workerUrl')] = '/path/to/mediabunny-dts.worker.js';
+```
+The value must be a string or `URL`. You can download the worker file from the [releases page](https://github.com/Vanilagy/mediabunny/releases); it's also included in the npm package under `dist/bundles/`. Since the codecs use WebAssembly, your policy must also allow `'wasm-unsafe-eval'` in `script-src`.
+
 ## Usage
 
 ```ts
@@ -113,6 +121,6 @@ The build artifacts included in this repo, which are also the ones bundled into 
 - Emscripten 4.0.21 (`d6f42310010ddec0753a69bab01a4b33aae255b7`)
 - `src/bridge.c` of this package
 
-SHA-256 of the WASM binary inlined in `build/dts.js`: `977a67976b1117cfd87d5d29b4d397f931c3ac230351bc11de235d8f9c94c3a5`
+SHA-256 of the WASM binary inlined in `build/dts.js`: `28f303f4c116ac74e9b1671ba579a5377f7c5c921437ab783be5779f22e8f48b`
 
 FFmpeg is licensed under the LGPL v2.1 or later; this build enables no GPL, version 3 or nonfree components. Its license files are in [`licenses/ffmpeg`](./licenses/ffmpeg). To use a modified FFmpeg, rebuild using the steps above.

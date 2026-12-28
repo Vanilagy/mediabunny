@@ -1,11 +1,13 @@
 // Adapted from https://github.com/mitschabaude/esbuild-plugin-inline-worker
 
 import * as esbuild from 'esbuild';
-import findCacheDir from 'find-cache-dir';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export function inlineWorkerPlugin(extraConfig: esbuild.BuildOptions): esbuild.Plugin {
+export const inlineWorkerPlugin = (
+	workerUrlSymbolName: string,
+	extraConfig: esbuild.BuildOptions,
+): esbuild.Plugin => {
 	return {
 		name: 'esbuild-plugin-inline-worker',
 
@@ -14,11 +16,20 @@ export function inlineWorkerPlugin(extraConfig: esbuild.BuildOptions): esbuild.P
 				{ filter: /\.worker\.(js|jsx|ts|tsx)$/ },
 				async ({ path: workerPath }) => {
 					const workerCode = await buildWorker(workerPath, extraConfig);
+
+					// Also ship the worker as a standalone file, for environments that can't run blob: workers
+					const outfile = build.initialOptions.outfile;
+					if (!outfile) {
+						throw new Error('Inlined workers require the outfile option.');
+					}
+					const bundleBase = outfile.replace(/(\.min)?\.(js|mjs|cjs)$/, '');
+					fs.mkdirSync(path.dirname(outfile), { recursive: true });
+					fs.writeFileSync(`${bundleBase}.worker.js`, workerCode);
+
 					return {
 						contents: `import inlineWorker from '__inline-worker'
-export default function Worker() {
-  return inlineWorker(${JSON.stringify(workerCode)});
-}
+const cache = {};
+export default () => inlineWorker(${JSON.stringify(workerCode)}, cache, ${JSON.stringify(workerUrlSymbolName)});
 `,
 						loader: 'js',
 					};
@@ -26,13 +37,31 @@ export default function Worker() {
 			);
 
 			const inlineWorkerFunctionCode = `
-export default async function inlineWorker(scriptText) {
+const inlineWorker = async (scriptText, cache, workerUrlSymbolName) => {
+	const workerUrl = globalThis[Symbol.for(workerUrlSymbolName)];
+	if (workerUrl !== undefined && typeof workerUrl !== 'string' && !(workerUrl instanceof URL)) {
+		throw new TypeError(
+			"globalThis[Symbol.for('" + workerUrlSymbolName + "')], when provided, must be a string or URL.",
+		);
+	}
+
 	if (typeof Worker !== 'undefined' && typeof Bun === 'undefined') {
 		// Browser, Deno (Deno can't do dynamic import of worker_threads)
 
-		const blob = new Blob([scriptText], { type: "text/javascript" });
-		const url = URL.createObjectURL(blob);
-		const worker = new Worker(url, { type: typeof Deno !== 'undefined' ? 'module' : undefined }); // module for Deno
+		const options = {
+			type: typeof Deno !== 'undefined' ? 'module' : undefined, // module for Deno
+		};
+
+		if (workerUrl !== undefined) {
+			return new Worker(workerUrl, options);
+		}
+
+		// Reused instead of revoked, since Deno fails when the URL is revoked right after creating the worker
+		if (!cache.url) {
+			const blob = new Blob([scriptText], { type: "text/javascript" });
+			cache.url = URL.createObjectURL(blob);
+		}
+		const worker = new Worker(cache.url, options);
 		return worker;
 	} else {
 		// Node, Bun (Bun's Worker is flaky, worker_threads works much better)
@@ -43,12 +72,18 @@ export default async function inlineWorker(scriptText) {
 		} catch {
 			Worker = require('worker_threads').Worker;
 		}
-		
+
+		if (workerUrl !== undefined) {
+			return new Worker(workerUrl);
+		}
+
 		const worker = new Worker(scriptText, { eval: true });
-		
+
 		return worker;
 	}
-}
+};
+
+export default inlineWorker;
 `;
 
 			build.onResolve({ filter: /^__inline-worker$/ }, ({ path }) => {
@@ -62,43 +97,24 @@ export default async function inlineWorker(scriptText) {
 			});
 		},
 	};
-}
+};
 
-const cacheDir = findCacheDir({
-	name: 'esbuild-plugin-inline-worker',
-	create: true,
-});
-if (cacheDir === undefined) {
-	throw new Error('Cache directory not found.');
-}
-
-let i = 0;
-
-async function buildWorker(workerPath: string, extraConfig: esbuild.BuildOptions) {
-	const scriptNameParts = path.basename(workerPath).split('.');
-	scriptNameParts.pop();
-	scriptNameParts.push(String(i)); // To make sure it doesn't clash with other builds
-	scriptNameParts.push('js');
-	const scriptName = scriptNameParts.join('.');
-	const bundlePath = path.resolve(cacheDir!, scriptName);
-
-	i = (i + 1) % 32;
-
+const buildWorker = async (workerPath: string, extraConfig: esbuild.BuildOptions) => {
 	if (extraConfig) {
 		delete extraConfig.entryPoints;
 		delete extraConfig.outfile;
 		delete extraConfig.outdir;
 	}
 
-	await esbuild.build({
+	const result = await esbuild.build({
 		entryPoints: [workerPath],
 		bundle: true,
 		minify: true,
-		outfile: bundlePath,
 		target: 'es2017',
 		format: 'esm',
 		...extraConfig,
+		write: false, // In memory
 	});
 
-	return fs.promises.readFile(bundlePath, { encoding: 'utf-8' });
-}
+	return result.outputFiles[0]!.text;
+};

@@ -28,6 +28,14 @@ Alternatively, directly include them using a script tag:
 
 This will expose the global objects `Mediabunny` and `MediabunnyMp3Encoder`. Use `mediabunny-mp3-encoder.d.ts` to provide types for these globals. You can download the built distribution files from the [releases page](https://github.com/Vanilagy/mediabunny/releases).
 
+### Content Security Policy
+
+The encoder runs in a Web Worker, which by default is created from a `blob:` URL. If your Content Security Policy doesn't allow that, host `mediabunny-mp3-encoder.worker.js` yourself and point the extension to it before encoding starts:
+```js
+globalThis[Symbol.for('@mediabunny/mp3-encoder:workerUrl')] = '/path/to/mediabunny-mp3-encoder.worker.js';
+```
+The value must be a string or `URL`. You can download the worker file from the [releases page](https://github.com/Vanilagy/mediabunny/releases); it's also included in the npm package under `dist/bundles/`. Since the encoder uses WebAssembly, your policy must also allow `'wasm-unsafe-eval'` in `script-src`.
+
 ## Usage
 
 ```ts
@@ -161,6 +169,6 @@ The build artifacts included in this repo, which are also the ones bundled into 
 - Emscripten 4.0.21 (`d6f42310010ddec0753a69bab01a4b33aae255b7`)
 - `src/lame-bridge.c` of this package
 
-SHA-256 of the WASM binary inlined in `build/lame.js`: `a680e507e9d91f1a4dcd6f846b9b94ff1fec7e19ff44e803358c218ddbe446a6`
+SHA-256 of the WASM binary inlined in `build/lame.js`: `8cdb32adfc0fbf02bf530e1510c26d8f461d00ab763b76aa04e9df8db8563f6f`
 
 LAME is licensed under the LGPL v2 or later; its license files are in [`licenses/lame`](./licenses/lame). To use a modified LAME, rebuild using the steps above.

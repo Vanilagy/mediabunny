@@ -31,12 +31,8 @@ Mediabunny is a JavaScript library for reading, writing, and converting media (l
     </picture>
   </a>
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://diffusion.studio/" target="_blank" rel="sponsored">
-    <img src="./docs/public/sponsors/diffusionstudio.png" width="60" height="60" alt="Diffusion Studio">
-  </a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://kino.ai/" target="_blank" rel="sponsored">
-    <img src="./docs/public/sponsors/kino.jpg" width="60" height="60" alt="Kino">
+    <img src="./docs/public/sponsors/kino.png" width="60" height="60" alt="Kino">
   </a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://screen.studio/" target="_blank" rel="sponsored">
@@ -109,6 +105,10 @@ Alternatively, include it directly with a script tag using one of the [builds](h
 ```
 
 Requires any JavaScript environment that can run ECMAScript 2021 or later. Mediabunny is expected to be run in modern browsers. For types, TypeScript 5.7 or later is required.
+
+### Content Security Policy
+
+If your Content Security Policy doesn't allow `blob:` workers, see [Content Security Policy](https://mediabunny.dev/guide/installation#content-security-policy).
 
 ### Read file metadata
 
