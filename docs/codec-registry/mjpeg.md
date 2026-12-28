@@ -40,4 +40,4 @@ The codec string must be `'jpeg'`.
 ## Quantizer range
 
 MJPEG supports quantizer values in the range [0, 100].
-Lower is worse and 100 is the best.
+Lower values produce higher quality, with 0 giving the highest quality and 100 the lowest.

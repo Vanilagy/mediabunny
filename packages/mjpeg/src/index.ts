@@ -106,22 +106,20 @@ class MjpegEncoder extends CustomVideoEncoder {
 		this.context = this.canvas.getContext('2d') ?? undefined;
 	}
 
-	private encodeAtQuality(videoSample: VideoSample, quality: number): Promise<Blob> {
-		assert(this.context && this.canvas);
-		this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
-		videoSample.drawWithFit(this.context, { fit: 'fill', rotation: 0, flip: false });
+	private encodeAtQuality(quality: number): Promise<Blob> {
+		assert(this.canvas);
 		return this.canvas.convertToBlob({ type: 'image/jpeg', quality });
 	}
 
 	// Blob.size is in bytes; all quality values and search bounds are unitless, from 0 to 1.
-	private async calibrateFrame(videoSample: VideoSample, targetSizeBytes: number) {
+	private async calibrateFrame(targetSizeBytes: number) {
 		let quality = 1;
-		let imageBlob = await this.encodeAtQuality(videoSample, quality);
+		let imageBlob = await this.encodeAtQuality(quality);
 		if (imageBlob.size <= targetSizeBytes) {
 			return { quality, imageBlob };
 		}
 
-		const minimumBlob = await this.encodeAtQuality(videoSample, 0);
+		const minimumBlob = await this.encodeAtQuality(0);
 		if (minimumBlob.size >= targetSizeBytes) {
 			return { quality: 0, imageBlob: minimumBlob };
 		}
@@ -135,7 +133,7 @@ class MjpegEncoder extends CustomVideoEncoder {
 		let upperQuality = 1;
 		for (let i = 0; i < 7; i++) {
 			const candidateQuality = (lowerQuality + upperQuality) / 2;
-			const candidate = await this.encodeAtQuality(videoSample, candidateQuality);
+			const candidate = await this.encodeAtQuality(candidateQuality);
 			// Bitrate is an average target, so keep the closest result on either side.
 			if (Math.abs(candidate.size - targetSizeBytes) < Math.abs(imageBlob.size - targetSizeBytes)) {
 				quality = candidateQuality;
@@ -153,11 +151,11 @@ class MjpegEncoder extends CustomVideoEncoder {
 	private async encodeFrame(videoSample: VideoSample, options: VideoEncoderEncodeOptions): Promise<Blob> {
 		const quantizer = options.mjpeg?.quantizer ?? null;
 		if (quantizer !== null) {
-			return this.encodeAtQuality(videoSample, 1 - quantizer / 100);
+			return this.encodeAtQuality(1 - quantizer / 100);
 		}
 
 		if (this.config.bitrate === undefined) {
-			return this.encodeAtQuality(videoSample, 1);
+			return this.encodeAtQuality(1);
 		}
 		// Estimate missing durations for rate control only, leaving packet timing unchanged.
 		const duration = videoSample.duration || 1 / (this.config.framerate || 30);
@@ -174,13 +172,13 @@ class MjpegEncoder extends CustomVideoEncoder {
 			|| Math.abs(targetSizeBytes / this.calibratedTargetSizeBytes - 1) > 0.1
 		) {
 			const calibrationTargetSizeBytes = targetSizeBytes * (1 + frameErrorRatio);
-			const calibratedFrame = await this.calibrateFrame(videoSample, calibrationTargetSizeBytes);
+			const calibratedFrame = await this.calibrateFrame(calibrationTargetSizeBytes);
 			quality = calibratedFrame.quality;
 			imageBlob = calibratedFrame.imageBlob;
 			this.calibratedTargetSizeBytes = targetSizeBytes;
 			this.bitrateState.smoothedError = 0;
 		} else {
-			imageBlob = await this.encodeAtQuality(videoSample, quality);
+			imageBlob = await this.encodeAtQuality(quality);
 		}
 
 		this.bitrateState.actualBytes += imageBlob.size;
@@ -198,6 +196,10 @@ class MjpegEncoder extends CustomVideoEncoder {
 	}
 
 	override async encode(videoSample: VideoSample, options: VideoEncoderEncodeOptions) {
+		assert(this.context && this.canvas);
+		this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
+		videoSample.drawWithFit(this.context, { fit: 'fill', rotation: 0, flip: false });
+
 		const imageBlob = await this.encodeFrame(videoSample, options);
 		const packetData = new Uint8Array(await imageBlob.arrayBuffer());
 

@@ -34,7 +34,7 @@
     "url": "https://github.com/sponsors/Vanilagy"
   },
   "peerDependencies": {
-    "mediabunny": "^1.49.0"
+    "mediabunny": "^1.66.8"
   },
   "keywords": [
     "mjpeg",
