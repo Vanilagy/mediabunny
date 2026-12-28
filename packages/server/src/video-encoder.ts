@@ -73,12 +73,12 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 
 	static override supports(codec: VideoCodec, config: VideoEncoderConfig): boolean {
 		if (config.bitrateMode === 'quantizer') {
-			return codec === 'avc' || codec === 'hevc' || codec === 'vp9' || codec === 'av1' || codec === 'mjpeg';
+			return codec === 'avc' || codec === 'hevc' || codec === 'vp9' || codec === 'av1';
 		}
 
 		return (
 			codec === 'avc' || codec === 'hevc' || codec === 'vp8' || codec === 'vp9' || codec === 'av1'
-			|| codec === 'prores' || codec === 'mjpeg'
+			|| codec === 'prores'
 		);
 	}
 
@@ -185,10 +185,6 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 		if (this.config.bitrateMode === 'constant') {
 			codecContext.rcMinRate = codecContext.bitRate;
 			codecContext.rcMaxRate = codecContext.bitRate;
-			// ffmpeg crashes without this
-			if (this.codec === 'mjpeg') {
-				codecContext.rcBufferSize = Math.ceil(Number(codecContext.bitRate) / 4);
-			}
 		}
 
 		const isRealtime = this.config.latencyMode === 'realtime';
@@ -258,9 +254,6 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 				// quantizer of 0 means elsewhere, and a mid-stream quantizer change would swap profiles under the
 				// decoder.
 				mapped = Math.max(this.quantizer, 1);
-			} else if (this.avCodec.name === 'mjpeg') {
-				// Map Mediabunny's 0-100 quantizer to FFmpeg's MJPEG qscale (2-31).
-				mapped = Math.round(2 + 29 * this.quantizer / 100);
 			} else {
 				// Everything else lines up with Mediabunny directly
 				mapped = this.quantizer;
@@ -279,7 +272,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			} else if (this.avCodec.name?.endsWith('_nvenc')) {
 				codecContext.setOption('rc', 'constqp');
 				codecContext.setOption('qp', String(mapped));
-			} else if (this.avCodec.name !== 'mjpeg') {
+			} else {
 				throw new Error(`Encoder '${this.avCodec.name}' cannot be used for quantizer-based encoding.`);
 			}
 
@@ -331,12 +324,6 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 			range = NodeAv.AVCOL_RANGE_JPEG;
 		}
 
-		// JPEG decoders assume full-range BT.601 even when the container signals a different matrix.
-		if (this.codec === 'mjpeg') {
-			matrix = NodeAv.AVCOL_SPC_SMPTE170M;
-			range = NodeAv.AVCOL_RANGE_JPEG;
-		}
-
 		codecContext.colorPrimaries = primaries;
 		codecContext.colorTrc = transfer;
 		codecContext.colorSpace = matrix;
@@ -357,8 +344,6 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 				quantizer = options.hevc?.quantizer;
 			} else if (this.codec === 'vp9') {
 				quantizer = options.vp9?.quantizer;
-			} else if (this.codec === 'mjpeg') {
-				quantizer = options.mjpeg?.quantizer;
 			} else {
 				quantizer = options.av1?.quantizer;
 			}
@@ -411,9 +396,7 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 		const requiresScaler
 			= this.codecContext.pixelFormat !== this.frame.format
 				|| this.codecContext.width !== this.frame.width
-				|| this.codecContext.height !== this.frame.height
-				|| this.codecContext.colorRange !== this.frame.colorRange
-				|| (this.codec === 'mjpeg' && this.codecContext.colorSpace !== this.frame.colorSpace);
+				|| this.codecContext.height !== this.frame.height;
 
 		if (requiresScaler) {
 			if (!this.scaler) {
@@ -700,23 +683,6 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 					hevcCodecInfo: null,
 					vp9CodecInfo: null,
 					av1CodecInfo,
-					proresFormat: null,
-				});
-			}
-		} else if (this.codec === 'mjpeg') {
-			if (!this.packetEmitted) {
-				decoderConfigCodecString = extractVideoCodecString({
-					width: this.config.width,
-					height: this.config.height,
-					codec: 'mjpeg',
-					codecDescription: null,
-					colorSpace: null,
-					avcType: null,
-					avcCodecInfo: null,
-					hevcType: null,
-					hevcCodecInfo: null,
-					vp9CodecInfo: null,
-					av1CodecInfo: null,
 					proresFormat: null,
 				});
 			}

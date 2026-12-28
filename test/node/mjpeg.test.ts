@@ -1,14 +1,13 @@
-import { beforeAll, expect, test } from 'vitest';
+import { expect, test } from 'vitest';
 import { Input } from '../../src/input.js';
 import { BufferSource, FilePathSource } from '../../src/source.js';
 import { ALL_FORMATS, MATROSKA } from '../../src/input-format.js';
 import { Output } from '../../src/output.js';
-import { MovOutputFormat, Mp4OutputFormat } from '../../src/output-format.js';
+import { Mp4OutputFormat } from '../../src/output-format.js';
 import { EncodedPacketSink } from '../../src/media-sink.js';
 import { BufferTarget } from '../../src/target.js';
 import { Conversion } from '../../src/conversion.js';
 import path from 'path';
-import { registerMediabunnyServer } from '@mediabunny/server';
 
 // From test/public: ffmpeg -i demo.mp4 -map 0:v:0 -c:v mjpeg -q:v 3 -pix_fmt yuvj420p mjpeg.mov
 const movFilePath = path.join(__dirname, '..', 'public/mjpeg.mov');
@@ -16,10 +15,6 @@ const movFilePath = path.join(__dirname, '..', 'public/mjpeg.mov');
 const mp4FilePath = path.join(__dirname, '..', 'public/mjpeg.mp4');
 // From test/public: ffmpeg -i demo.mp4 -map 0:v:0 -c:v mjpeg -q:v 3 -pix_fmt yuvj420p mjpeg.mkv
 const mkvFilePath = path.join(__dirname, '../public/mjpeg.mkv');
-
-beforeAll(() => {
-	registerMediabunnyServer();
-});
 
 test.concurrent('reading FFmpeg MJPEG in an mp4v sample entry', async () => {
 	using input = new Input({
@@ -69,41 +64,6 @@ test.concurrent('mjpeg reading', { timeout: 20_000 }, async () => {
 	expect(await videoTrack.getCodec()).toBe('mjpeg');
 	expect(await videoTrack.getCodedWidth()).toBe(640);
 	expect(await videoTrack.getCodedHeight()).toBe(360);
-
-	const decoderConfig = (await videoTrack.getDecoderConfig())!;
-	expect(decoderConfig.codec).toBe('jpeg');
-	expect(decoderConfig.description).toBeUndefined();
-});
-
-test.concurrent('transcoding to mjpeg', { timeout: 20_000 }, async () => {
-	using input = new Input({
-		source: new FilePathSource(movFilePath),
-		formats: ALL_FORMATS,
-	});
-
-	const output = new Output({
-		format: new MovOutputFormat(),
-		target: new BufferTarget(),
-	});
-
-	const conversion = await Conversion.init({
-		input,
-		output,
-		video: {
-			codec: 'mjpeg',
-			forceTranscode: true,
-		},
-	});
-	await conversion.execute();
-
-	using newInput = new Input({
-		source: new BufferSource(output.target.buffer!),
-		formats: ALL_FORMATS,
-	});
-
-	const videoTrack = (await newInput.getPrimaryVideoTrack())!;
-	expect(await videoTrack.getCodec()).toBe('mjpeg');
-	expect((await videoTrack.computePacketStats()).packetCount).toBe(125);
 
 	const decoderConfig = (await videoTrack.getDecoderConfig())!;
 	expect(decoderConfig.codec).toBe('jpeg');

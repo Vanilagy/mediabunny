@@ -11,6 +11,15 @@ WebCodecs don't support mjpeg. This extension uses Mediabunny's [custom coder AP
 	<span class="vpi-arrow-right" />
 </a>
 
+## MJPEG support
+
+| Environment | Read and write packets | Decode | Encode | Fixed quantizer | Target bitrate |
+| --- | --- | --- | --- | --- | --- |
+| Browser with `@mediabunny/mjpeg` | Yes | Yes | Yes | Yes | Yes |
+| Server with `@mediabunny/server` | Yes | No | No | No | No |
+
+Mediabunny can copy MJPEG packets between MP4, MOV, and Matroska files without either extension.
+
 ## Installation
 
 This library peer-depends on Mediabunny. Install both using npm:
