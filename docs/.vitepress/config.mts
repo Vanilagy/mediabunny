@@ -129,6 +129,7 @@ export default withMermaid({
 						{ text: 'truehd', link: '/guide/extensions/truehd' },
 						{ text: 'flac-encoder', link: '/guide/extensions/flac-encoder' },
 						{ text: 'prores', link: '/guide/extensions/prores' },
+						{ text: 'mjpeg', link: '/guide/extensions/mjpeg' },
 					],
 				},
 			],
@@ -152,6 +153,7 @@ export default withMermaid({
 						{ text: 'VP9', link: '/codec-registry/vp9' },
 						{ text: 'AV1', link: '/codec-registry/av1' },
 						{ text: 'ProRes', link: '/codec-registry/prores' },
+						{ text: 'MJPEG', link: '/codec-registry/mjpeg' },
 					],
 				},
 				{
