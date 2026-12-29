@@ -232,7 +232,7 @@ export const copyVideoSampleToAvFrame = async (sample: VideoSample, frame: NodeA
 
 	const size = sample.allocationSize();
 	if (!lastBuffer || lastBuffer.byteLength !== size) {
-		lastBuffer = Buffer.from({ length: size });
+		lastBuffer = Buffer.alloc(size);
 	}
 
 	await sample.copyTo(lastBuffer);
