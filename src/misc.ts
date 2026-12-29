@@ -783,7 +783,7 @@ export const floorToMultiple = (value: number, multiple: number) => {
 };
 
 export const floorToDivisor = (value: number, multiple: number) => {
-	return Math.floor(value * multiple) / multiple;
+	return Math.floor(roundIfAlmostInteger(value * multiple)) / multiple;
 };
 
 export const ilog = (x: number) => {
