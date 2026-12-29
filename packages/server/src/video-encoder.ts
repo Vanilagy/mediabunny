@@ -51,6 +51,14 @@ const PRORES_FOURCC_TO_PROFILE: Record<ProresFourCc, NodeAv.AVProfile> = {
 	ap4x: NodeAv.AV_PROFILE_PRORES_XQ,
 };
 
+// FFmpeg's default encoder for a codec isn't always a software one (on arm64 Linux, it's Rockchip's h264_rkmpp and
+// hevc_rkmpp), so these are looked up by name first
+const PREFERRED_SOFTWARE_ENCODERS: Partial<Record<VideoCodec, NodeAv.FFVideoEncoder>> = {
+	avc: NodeAv.FF_ENCODER_LIBX264,
+	hevc: NodeAv.FF_ENCODER_LIBX265,
+	prores: NodeAv.FF_ENCODER_PRORES_KS,
+};
+
 export class NodeAvVideoEncoder extends CustomVideoEncoder {
 	frame!: NodeAv.Frame;
 	packet!: NodeAv.Packet;
@@ -94,15 +102,8 @@ export class NodeAvVideoEncoder extends CustomVideoEncoder {
 		assert(codecId !== undefined);
 
 		const getSoftwareCodec = () => {
-			if (this.codec === 'prores') {
-				// Prefer prores_ks for ProRes
-				const proresKs = NodeAv.Codec.findEncoderByName(NodeAv.FF_ENCODER_PRORES_KS);
-				if (proresKs) {
-					return proresKs;
-				}
-			}
-
-			return NodeAv.Codec.findEncoder(codecId);
+			const preferred = PREFERRED_SOFTWARE_ENCODERS[this.codec];
+			return (preferred && NodeAv.Codec.findEncoderByName(preferred)) ?? NodeAv.Codec.findEncoder(codecId);
 		};
 
 		let codec: NodeAv.Codec | null = null;
