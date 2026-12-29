@@ -2222,6 +2222,31 @@ describe('Video', async () => {
 			await conversion.execute();
 		});
 
+		test('maxFrameRate preserves source timestamps and the trimmed end', async () => {
+			using input = new Input({
+				source: new FilePathSource('./test/public/video.mp4'),
+				formats: ALL_FORMATS,
+			});
+			const frames: number[][] = [];
+			const conversion = await Conversion.init({
+				input,
+				output: new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() }),
+				trim: { start: 0.02, end: 0.15 },
+				video: {
+					maxFrameRate: 12.5,
+					process: (sample) => {
+						frames.push([sample.microsecondTimestamp, sample.microsecondDuration]);
+						return sample;
+					},
+				},
+				audio: { discard: true },
+			});
+			await conversion.execute();
+
+			// The 25 fps source has frames at 0, 40, 80 and 120 ms. Both ends cut through a frame.
+			expect(frames).toEqual([[0, 60000], [60000, 70000]]);
+		});
+
 		test('Transform keeps per-sample encode options', async () => {
 			const output = new Output({
 				format: new Mp4OutputFormat(),

@@ -229,10 +229,15 @@ export type ConversionVideoOptions = {
 	 */
 	crop?: CropRectangle;
 	/**
-	 * The desired frame rate of the output video, in hertz. If not specified, the original input frame rate will
-	 * be used (which may be variable).
+	 * The desired constant frame rate of the output video, in hertz. By default the input timing is preserved.
 	 */
 	frameRate?: number;
+	/**
+	 * Limits the frame rate in hertz by dropping frames before resizing and processing. Retained frames keep
+	 * their timestamps, so the spacing between consecutive frames can vary. Never duplicates frames.
+	 * Forces transcoding and cannot be combined with `frameRate`.
+	 */
+	maxFrameRate?: number;
 	/** The desired output video codec. */
 	codec?: VideoCodec;
 	/** The desired quality of the output video. */
@@ -498,6 +503,14 @@ const validateVideoOptions = (videoOptions: ConversionVideoOptions) => {
 		&& (!Number.isFinite(videoOptions.frameRate) || videoOptions.frameRate <= 0)
 	) {
 		throw new TypeError('options.video.frameRate, when provided, must be a finite positive number.');
+	}
+	if (videoOptions?.maxFrameRate !== undefined) {
+		if (!Number.isFinite(videoOptions.maxFrameRate) || videoOptions.maxFrameRate <= 0) {
+			throw new TypeError('options.video.maxFrameRate must be a finite positive number.');
+		}
+		if (videoOptions.frameRate !== undefined) {
+			throw new TypeError('options.video.frameRate and maxFrameRate cannot be combined.');
+		}
 	}
 	if (videoOptions?.alpha !== undefined && !['discard', 'keep'].includes(videoOptions.alpha)) {
 		throw new TypeError('options.video.alpha, when provided, must be either \'discard\' or \'keep\'.');
@@ -1597,6 +1610,7 @@ export class Conversion {
 		let needsTranscode = !this._copyMode
 			|| !!trackOptions.forceTranscode
 			|| !!trackOptions.frameRate
+			|| trackOptions.maxFrameRate !== undefined
 			|| trackOptions.keyFrameInterval !== undefined
 			|| trackOptions.process !== undefined
 			|| trackOptions.quality !== undefined
@@ -1967,7 +1981,12 @@ export class Conversion {
 			this._registerTrackPump(async (pump) => {
 				const sink = new VideoSampleSink(track, { hardwareAcceleration: trackOptions.hardwareAcceleration });
 
-				for await (using sample of sink.samples(this._startTimestamp, this._endTimestamp)) {
+				const samples = sink.samples(this._startTimestamp, this._endTimestamp);
+				const selected = trackOptions.maxFrameRate === undefined
+					? samples
+					: this._limitFrameRate(samples, trackOptions.maxFrameRate);
+
+				for await (using sample of selected) {
 					if (this._state === 'canceled') {
 						break;
 					}
@@ -2026,11 +2045,11 @@ export class Conversion {
 				? this._startTimestamp
 				: copyStartPacket?.timestamp ?? this._startTimestamp;
 
-			// Frames map 1:1 to packets, so the input's packet rate is a good stand-in unless the frame rate is changed
+			// Use the output rate or cap because the first packets can underestimate later variable-rate sections.
 			maximumPacketCount = await this._estimateMaximumPacketCount(
 				track,
 				startTimestamp,
-				trackOptions.frameRate ?? null,
+				trackOptions.frameRate ?? trackOptions.maxFrameRate ?? null,
 			);
 		}
 
@@ -2055,6 +2074,82 @@ export class Conversion {
 		this.utilizedTracks.push(track);
 		this._outputTrackIds.push(outputTrackId);
 		this._outputOwnTrackGroups.push(ownGroup);
+	}
+
+	/** @internal */
+	async* _limitFrameRate(samples: AsyncIterable<VideoSample>, rate: number) {
+		// Allow for millisecond timestamps (e.g. 33 ms at 30 fps), even after remuxing to a finer time base.
+		const tolerance = Math.min(0.001, 0.25 / rate);
+		let origin = 0;
+		let nextSlot = 0;
+		let pending = null as VideoSample | null;
+		let candidate: VideoSample | null = null;
+
+		// Keep the frame visible at each sampling point. A frame starting just before the point takes
+		// precedence over one ending there. Count slots from the origin to avoid accumulating drift.
+		const select = (sample: VideoSample, end: number) => {
+			const boundary = origin + nextSlot / rate;
+			if (pending && sample.timestamp < boundary - tolerance && end <= boundary + tolerance) {
+				sample.close();
+				pending.setDuration(Math.max(pending.duration, end - pending.timestamp));
+				return null;
+			}
+
+			if (!pending) {
+				// Anchor before clamping so trimming inside the first frame doesn't shift the grid.
+				origin = sample.timestamp;
+			}
+			nextSlot = Math.max(nextSlot, Math.floor((sample.timestamp - origin + tolerance) * rate)) + 1;
+			const previous = pending;
+			pending = sample;
+			return previous;
+		};
+
+		try {
+			for await (const sample of samples) {
+				if (this._state === 'canceled') {
+					sample.close();
+					return;
+				}
+
+				const end = sample.timestamp + sample.duration;
+				if (end < this._startTimestamp || (end === this._startTimestamp && sample.duration > 0)) {
+					sample.close();
+					continue;
+				}
+
+				// Durations can be missing or short. Wait for the next timestamp before dropping a frame.
+				const current: VideoSample | null = candidate;
+				candidate = sample;
+				if (current) {
+					const ready = select(current, sample.timestamp);
+					if (ready) {
+						yield ready;
+					}
+				}
+			}
+
+			if (candidate) {
+				const end = candidate.duration === 0
+					? Infinity
+					: Math.min(
+							candidate.timestamp + candidate.duration, this._endTimestamp,
+						);
+				const ready = select(candidate, end);
+				candidate = null;
+				if (ready) {
+					yield ready;
+				}
+			}
+			if (pending) {
+				const last = pending;
+				pending = null;
+				yield last;
+			}
+		} finally {
+			candidate?.close();
+			pending?.close();
+		}
 	}
 
 	/** @internal */
