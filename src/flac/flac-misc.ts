@@ -164,3 +164,16 @@ export const calculateCrc8 = (data: Uint8Array) => {
 
 	return crc;
 };
+
+export const calculateCrc16 = (bytes: number[] | Uint8Array) => {
+	let crc = 0;
+	for (const byte of bytes) {
+		crc ^= byte << 8;
+		for (let i = 0; i < 8; i++) {
+			crc = (crc & 0x8000) ? (crc << 1) ^ 0x8005 : crc << 1;
+			crc &= 0xffff;
+		}
+	}
+
+	return crc;
+};

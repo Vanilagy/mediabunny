@@ -18,10 +18,14 @@ import { Muxer } from '../muxer';
 import { Output, OutputAudioTrack } from '../output';
 import { FlacOutputFormat } from '../output-format';
 import { EncodedPacket } from '../packet';
-import { FileSlice, readBytes } from '../reader';
+import { FileSlice } from '../reader';
 import { AttachedImage, metadataTagsAreEmpty } from '../metadata';
 import { Writer } from '../writer';
 import {
+	calculateCrc8,
+	calculateCrc16,
+	getSampleRateOrUncommon,
+	readSampleRate,
 	readBlockSize,
 	getBlockSizeOrUncommon,
 	readCodedNumber,
@@ -297,17 +301,32 @@ export class FlacMuxer extends Muxer {
 				this.writeVorbisCommentAndPictureBlock();
 			}
 
-			const slice = FileSlice.tempFromBytes(packet.data);
-			slice.skip(2);
-			const bytes = readBytes(slice, 2);
-			const bitstream = new Bitstream(bytes);
-			const blockSizeOrUncommon = getBlockSizeOrUncommon(bitstream.readBits(4));
+			let data = packet.data;
+			const slice = FileSlice.tempFromBytes(data);
+			slice.skip(4);
+			const blockSizeOrUncommon = getBlockSizeOrUncommon(data[2]! >> 4);
 			if (blockSizeOrUncommon === null) {
 				throw new Error('Invalid FLAC frame: Invalid block size.');
 			}
 
-			readCodedNumber(slice); // num
+			const number = readCodedNumber(slice);
+			const numberEnd = slice.filePos;
 			const blockSize = readBlockSize(slice, blockSizeOrUncommon);
+
+			// Copied frames may still be numbered relative to the untrimmed stream. Variable-block streams
+			// count samples instead of frames.
+			const expectedNumber = (data[1]! & 1) ? this.totalSamples : this.frameCount;
+			if (number !== expectedNumber) {
+				const sampleRate = getSampleRateOrUncommon(data[2]! & 0xf, this.sampleRate!);
+				if (sampleRate === null) {
+					throw new Error('Invalid FLAC frame: Invalid sample rate.');
+				}
+				readSampleRate(slice, sampleRate);
+				data = renumberFrame(data, expectedNumber, numberEnd, slice.filePos);
+			}
+
+			this.frameCount++;
+			this.totalSamples += blockSize;
 
 			if (!this.format._options.appendOnly) {
 				// The minimum excludes the last block, so a block only counts toward it once the next one comes in
@@ -316,19 +335,17 @@ export class FlacMuxer extends Muxer {
 					this.minimumBlockSize = Math.min(this.minimumBlockSize, this.lastBlockSize);
 				}
 
-				this.frameCount++;
 				this.maximumBlockSize = Math.max(this.maximumBlockSize, blockSize);
 				this.lastBlockSize = blockSize;
-				this.minimumFrameSize = Math.min(this.minimumFrameSize, packet.data.length);
-				this.maximumFrameSize = Math.max(this.maximumFrameSize, packet.data.length);
-				this.totalSamples += blockSize;
+				this.minimumFrameSize = Math.min(this.minimumFrameSize, data.length);
+				this.maximumFrameSize = Math.max(this.maximumFrameSize, data.length);
 			}
 
 			const startPos = this.writer.getPos();
-			this.writer.write(packet.data);
+			this.writer.write(data);
 
 			if (this.format._options.onFrame) {
-				this.format._options.onFrame(packet.data, startPos);
+				this.format._options.onFrame(data, startPos);
 			}
 
 			await this.writer.flush();
@@ -395,3 +412,28 @@ export class FlacMuxer extends Muxer {
 		release();
 	}
 }
+
+const renumberFrame = (data: Uint8Array, number: number, numberEnd: number, crcOffset: number) => {
+	// FLAC uses an extended UTF-8 encoding for numbers up to 36 bits.
+	// https://www.rfc-editor.org/rfc/rfc9639.html#name-coded-number
+	let length = 1;
+	while (number >= (length === 1 ? 128 : 2 ** (5 * length + 1))) {
+		length++;
+	}
+
+	const delta = 4 + length - numberEnd;
+	const frame = new Uint8Array(data.length + delta);
+	frame.set(data.subarray(0, 4));
+	frame.set(data.subarray(numberEnd), 4 + length);
+
+	for (let i = length - 1; i > 0; i--) {
+		frame[4 + i] = 0x80 | (number & 0x3f);
+		number = Math.floor(number / 64);
+	}
+	frame[4] = length === 1 ? number : (0xff << (8 - length)) | number;
+
+	crcOffset += delta;
+	frame[crcOffset] = calculateCrc8(frame.subarray(0, crcOffset));
+	toDataView(frame).setUint16(frame.length - 2, calculateCrc16(frame.subarray(0, -2)));
+	return frame;
+};

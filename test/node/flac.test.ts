@@ -15,7 +15,7 @@ import { FlacOutputFormat } from '../../src/output-format.js';
 import { Conversion } from '../../src/conversion.js';
 import { VERSIONED_NAME } from '../../src/version.js';
 import { AttachedImage, MetadataTags } from '../../src/metadata.js';
-import { calculateCrc8 } from '../../src/flac/flac-misc.js';
+import { calculateCrc8, calculateCrc16 } from '../../src/flac/flac-misc.js';
 import { Bitstream } from '../../shared/bitstream.js';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
@@ -152,6 +152,31 @@ test('can get metadata', async () => {
 			vendor: 'Lavf58.76.100',
 		},
 	});
+});
+
+test('Trimmed FLAC frames are numbered from zero', async () => {
+	using input = new Input({ source: new FilePathSource(SAMPLE_PATH), formats: [FLAC] });
+	let frameCount = 0;
+	const output = new Output({
+		format: new FlacOutputFormat({
+			onFrame(data) {
+				// The input starts this clip at frame 139, so the coded number also shrinks by a byte.
+				expect(data[4]).toBe(frameCount++);
+				expect(calculateCrc8(data.subarray(0, 6))).toBe(0);
+				expect(calculateCrc16(data)).toBe(0);
+			},
+		}),
+		target: new BufferTarget(),
+	});
+
+	const conversion = await Conversion.init({
+		input,
+		output,
+		trim: { start: 13, end: 15 },
+		copy: { shiftTolerance: 0.1 },
+	});
+	await conversion.execute();
+	expect(frameCount).toBe(23);
 });
 
 test('can re-mux a .flac', async () => {
@@ -434,19 +459,6 @@ const createFlacFile = (options: {
 		...streamInfo.bytes,
 		...frames,
 	]);
-};
-
-const calculateCrc16 = (bytes: number[]) => {
-	let crc = 0;
-	for (const byte of bytes) {
-		crc ^= byte << 8;
-		for (let i = 0; i < 8; i++) {
-			crc = (crc & 0x8000) ? (crc << 1) ^ 0x8005 : crc << 1;
-			crc &= 0xffff;
-		}
-	}
-
-	return crc;
 };
 
 test('Concurrent first timestamp and duration queries', async () => {
