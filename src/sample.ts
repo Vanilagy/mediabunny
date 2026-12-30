@@ -34,6 +34,7 @@ import {
 	DeepReadonly,
 } from './misc';
 import { Logging } from './logging';
+import { downscaleWithWebGpu } from './webgpu-transform';
 
 polyfillSymbolDispose();
 
@@ -1702,6 +1703,25 @@ export class VideoSample implements Disposable {
 
 			if (result !== null) {
 				return result;
+			}
+		}
+
+		// Avoid the oversized intermediate mipmap canvas when downscaling a VideoFrame.
+		if (isVideoFrame(this._data) && 2 * targetWidth < cropWidth && 2 * targetHeight < cropHeight) {
+			const frame = await downscaleWithWebGpu(this._data, description, {
+				timestamp: Math.trunc(this.timestamp * SECOND_TO_MICROSECOND_FACTOR),
+				duration: Math.trunc(this.duration * SECOND_TO_MICROSECOND_FACTOR) || undefined,
+			});
+			if (this._closed) {
+				frame?.close();
+				throw new Error('VideoSample is closed.');
+			}
+			if (frame) {
+				return new VideoSample(frame, {
+					timestamp: this.timestamp,
+					duration: this.duration,
+					encodeOptions: this.encodeOptions,
+				});
 			}
 		}
 
