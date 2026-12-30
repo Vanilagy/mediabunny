@@ -181,6 +181,7 @@ type InternalTrack = {
 		avcCodecInfo: AvcDecoderConfigurationRecord | null;
 		hevcType: 'hev1' | 'hvc1' | null;
 		hevcCodecInfo: HevcDecoderConfigurationRecord | null;
+		dolbyVisionCodecString: string | null;
 		vp9CodecInfo: Vp9CodecInfo | null;
 		av1CodecInfo: Av1CodecInfo | null;
 		proresCodecInfo: ProresCodecInfo | null;
@@ -389,7 +390,7 @@ export class IsobmffDemuxer extends Demuxer {
 
 		const backings = await this.getTrackBackings();
 		const codecStrings = await Promise.all(backings.map(
-			x => x.getDecoderConfig().then(c => c?.codec ?? null),
+			async x => (await x.getMetadataCodecParameterString?.()) ?? (await x.getDecoderConfig())?.codec ?? null,
 		));
 
 		return buildIsobmffMimeType({
@@ -1272,6 +1273,7 @@ export class IsobmffDemuxer extends Demuxer {
 						avcCodecInfo: null,
 						hevcType: null,
 						hevcCodecInfo: null,
+						dolbyVisionCodecString: null,
 						vp9CodecInfo: null,
 						av1CodecInfo: null,
 						proresCodecInfo: null,
@@ -1335,6 +1337,7 @@ export class IsobmffDemuxer extends Demuxer {
 						track.info.height = readU16Be(slice);
 						track.info.squarePixelWidth = track.info.width;
 						track.info.squarePixelHeight = track.info.height;
+						track.info.dolbyVisionCodecString = null;
 
 						slice.skip(4 + 4 + 4 + 2 + 32 + 2 + 2);
 
@@ -1362,9 +1365,13 @@ export class IsobmffDemuxer extends Demuxer {
 							track.info.avcType = codecName === 'avc3' || codecName === 'aivx'
 								? 3
 								: 1;
-						} else if (codecName === 'hvc1' || codecName === 'hev1') {
+						} else if (
+							codecName === 'hvc1' || codecName === 'hev1'
+							|| codecName === 'dvh1' || codecName === 'dvhe'
+						) {
+							// Use the underlying HEVC type for WebCodecs
 							track.info.codec = 'hevc';
-							track.info.hevcType = codecName;
+							track.info.hevcType = codecName === 'hev1' || codecName === 'dvhe' ? 'hev1' : 'hvc1';
 						} else if (codecName === 'vp08') {
 							track.info.codec = 'vp8';
 						} else if (codecName === 'vp09') {
@@ -1691,6 +1698,27 @@ export class IsobmffDemuxer extends Demuxer {
 				const spsInfo = sps && parseHevcSps(sps);
 				if (spsInfo) {
 					applySpsPixelAspectRatio(track, spsInfo.pixelAspectRatio);
+				}
+			}; break;
+
+			case 'dvcC':
+			case 'dvvC': {
+				const track = this.currentTrack;
+				if (!track || track.info?.type !== 'video') {
+					break;
+				}
+
+				if (boxInfo.contentSize < 4) {
+					break;
+				}
+
+				const entry = track.internalCodecId?.toLowerCase();
+				if (entry === 'dvh1' || entry === 'dvhe') {
+					slice.skip(2); // dv_version_major, dv_version_minor
+					const flags = readU16Be(slice);
+					const profile = (flags >> 9).toString().padStart(2, '0');
+					const level = ((flags >> 3) & 0x3f).toString().padStart(2, '0');
+					track.info.dolbyVisionCodecString = `${entry}.${profile}.${level}`;
 				}
 			}; break;
 
@@ -3998,6 +4026,10 @@ class IsobmffVideoTrackBacking extends IsobmffTrackBacking implements InputVideo
 
 	override getCodec(): VideoCodec | null {
 		return this.internalTrack.info.codec;
+	}
+
+	getMetadataCodecParameterString() {
+		return this.internalTrack.info.dolbyVisionCodecString;
 	}
 
 	getCodedWidth() {
