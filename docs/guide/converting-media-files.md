@@ -428,6 +428,8 @@ const conversion = await Conversion.init({
 
 In this case, the output will be 15 seconds long.
 
+Set `trim.pad: true` to give all converted audio and video tracks the same start and end. Short audio tracks get silence and short video tracks hold their first or last frame. For example, `trim: { pad: true }` keeps the full six seconds of a recording with two seconds of picture and six seconds of sound. Padding forces transcoding and is applied before custom sample processing. Live inputs require a finite `trim.end`.
+
 If only `start` is set, the clip will run until the end of the input file. If only `end` is set, the clip will start at the beginning of the input file.
 
 Note that when using the trimming defaults, the resulting media file will always begin at timestamp 0. If your input file has a start time offset (like is common with MPEG-TS files) and you want to retain that, use `trim: { start: 0 }` to ensure timestamps don't get shifted.
