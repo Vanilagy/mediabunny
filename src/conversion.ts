@@ -1933,6 +1933,7 @@ export class Conversion {
 
 			if (trackOptions.frameRate) {
 				encodingConfig.transform.frameRate = trackOptions.frameRate;
+				encodingConfig.transform._inputTimeResolution = await track.getTimeResolution();
 			}
 
 			if (trackOptions.process) {

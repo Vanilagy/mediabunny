@@ -131,6 +131,8 @@ export type VideoTransformOptions = {
 	 * The frame rate in hertz to normalize the video frame stream to.
 	 */
 	frameRate?: number;
+	/** @internal */
+	_inputTimeResolution?: number;
 	/**
 	 * Allows for custom user-defined processing of video frames, e.g. for applying overlays, color transformations,
 	 * or timestamp modifications. Will be called for each video frame after transformations and frame rate
