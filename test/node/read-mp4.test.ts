@@ -52,6 +52,36 @@ test('Should be able to get packets from a .MP4 file', async () => {
 	]);
 });
 
+test.each([
+	['dvh1', 'hvc1', 'dvh1.05.07'],
+	['dvhe', 'hev1', 'dvhe.05.07'],
+	['hvc1', 'hvc1', 'hvc1.2.4.L153.B0'],
+	['hev1', 'hev1', 'hev1.2.4.L153.B0'],
+] as const)('HEVC decoder configuration and codec string for %s', async (entry, base, codecString) => {
+	const hvcc = concat(
+		[1, 2], u32(0x20000000), [0xb0], zeros(5), [153, 0xf0, 0, 0xfc, 0xfd, 0xfa, 0xfa, 0, 0, 15, 0],
+	);
+	const dvConfig = entry === base
+		? box('dvvC', [1, 0, 0x10, 0x2d, 0x10], zeros(19)) // Profile 8.1, HDR10-compatible
+		: box('dvcC', [1, 0, 0x0a, 0x3d], zeros(20)); // Profile 5, level 7
+	const sampleEntry = videoSampleEntry(entry, box('hvcC', hvcc), dvConfig);
+	const file = concat(
+		box('ftyp', ascii('isom'), u32(0), ascii('isom')),
+		box('moov', mvhd(), trak('vide', mdhd(1000), fullBox('stsd', 0, 0, u32(1), sampleEntry))),
+	);
+
+	using input = new Input({ source: new BufferSource(file), formats: [MP4] });
+	const track = await input.getPrimaryVideoTrack();
+	assert(track);
+	expect(await track.getInternalCodecId()).toBe(entry);
+	expect(await track.getCodec()).toBe('hevc');
+	const config = await track.getDecoderConfig();
+	expect(config?.codec).toBe(`${base}.2.4.L153.B0`);
+	expect(config?.description).toEqual(hvcc);
+	expect(await track.getCodecParameterString()).toBe(codecString);
+	expect(await input.getMimeType()).toBe(`video/mp4; codecs="${codecString}"`);
+});
+
 test('MP4 nclx color information', async () => {
 	const output = new Output({
 		format: new Mp4OutputFormat(),
