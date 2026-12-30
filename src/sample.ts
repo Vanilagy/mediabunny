@@ -1519,7 +1519,7 @@ export class VideoSample implements Disposable {
 		const drawHeight = targetHeight * 2 ** mipLevels;
 
 		const { canvas, context, isNew } = mipLevels > 0
-			? getTransformationCanvas(drawWidth, drawHeight)
+			? getTransformationCanvas(drawWidth, drawHeight, !options.fillBlack)
 			: { canvas: targetCanvas, context: targetContext, isNew: options.targetIsFresh };
 
 		context.imageSmoothingQuality = 'high';
@@ -1707,7 +1707,11 @@ export class VideoSample implements Disposable {
 
 		// We need to handle it ourselves, and we use canvases to do it
 
-		const { canvas, context, isNew } = getTransformationCanvas(description.width, description.height);
+		const { canvas, context, isNew } = getTransformationCanvas(
+			description.width,
+			description.height,
+			description.alpha === 'keep',
+		);
 
 		this._drawWithFitAndMipmapping(canvas, context, {
 			fit: description.fit,
@@ -1908,13 +1912,54 @@ const TRANSFORMATION_CANVAS_CACHE_MAX_SIZE = 3;
 const transformationCanvasCache: {
 	canvas: HTMLCanvasElement | OffscreenCanvas;
 	context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+	alpha: boolean;
 	age: number;
 }[] = [];
 let transformationCanvasCacheNextAge = 0;
 
-const getTransformationCanvas = (width: number, height: number) => {
+let activeTransformationScopes = 0;
+let transformationIdleTimer: ReturnType<typeof setTimeout> | undefined;
+
+const releaseTransformationCanvas = (canvas: HTMLCanvasElement | OffscreenCanvas) => {
+	// VideoSample snapshots the canvas into a VideoFrame or copies it to a separate canvas.
+	canvas.width = 0;
+	canvas.height = 0;
+};
+
+const clearTransformationCanvasCache = () => {
 	for (const entry of transformationCanvasCache) {
-		if (entry.canvas.width === width && entry.canvas.height === height) {
+		releaseTransformationCanvas(entry.canvas);
+	}
+	transformationCanvasCache.length = 0;
+};
+
+/** @internal */
+export const beginTransformationScope = () => {
+	activeTransformationScopes++;
+	clearTimeout(transformationIdleTimer);
+};
+
+/** @internal */
+export const endTransformationScope = () => {
+	if (--activeTransformationScopes === 0) {
+		clearTransformationCanvasCache();
+	}
+};
+
+const getTransformationCanvas = (width: number, height: number, alpha: boolean) => {
+	// Standalone transforms have no explicit end. Avoid scheduling a timer per frame during conversion.
+	if (activeTransformationScopes === 0) {
+		clearTimeout(transformationIdleTimer);
+		transformationIdleTimer = setTimeout(clearTransformationCanvasCache, 10_000);
+		if (typeof transformationIdleTimer === 'object' && 'unref' in transformationIdleTimer) {
+			transformationIdleTimer.unref();
+		}
+	}
+
+	alpha ||= isFirefox(); // Firefox has VideoFrame glitches with opaque canvases
+
+	for (const entry of transformationCanvasCache) {
+		if (entry.canvas.width === width && entry.canvas.height === height && entry.alpha === alpha) {
 			entry.age = transformationCanvasCacheNextAge++;
 			return { canvas: entry.canvas, context: entry.context, isNew: false };
 		}
@@ -1938,7 +1983,7 @@ const getTransformationCanvas = (width: number, height: number) => {
 	}
 
 	const context = canvas.getContext('2d', {
-		alpha: true,
+		alpha,
 		willReadFrequently: false,
 	}) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 	if (!context) {
@@ -1949,12 +1994,15 @@ const getTransformationCanvas = (width: number, height: number) => {
 	}
 
 	if (transformationCanvasCache.length >= TRANSFORMATION_CANVAS_CACHE_MAX_SIZE) {
-		transformationCanvasCache.splice(arrayArgmin(transformationCanvasCache, x => x.age), 1);
+		const oldest = arrayArgmin(transformationCanvasCache, x => x.age);
+		releaseTransformationCanvas(transformationCanvasCache[oldest]!.canvas);
+		transformationCanvasCache.splice(oldest, 1);
 	}
 
 	transformationCanvasCache.push({
 		canvas,
 		context,
+		alpha,
 		age: transformationCanvasCacheNextAge++,
 	});
 
