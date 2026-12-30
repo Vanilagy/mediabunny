@@ -271,6 +271,7 @@ class VideoEncoderWrapper {
 	private outputHeight: number | null = null;
 
 	private addMutex = new AsyncMutex();
+	private transformLifetime: AbortController | null = null;
 
 	// Frame rate normalization state
 	private frameRateLastSample: VideoSample | null = null;
@@ -382,6 +383,7 @@ class VideoEncoderWrapper {
 					targetHeight = this.outputHeight!;
 				}
 
+				this.transformLifetime ??= new AbortController();
 				const transformed = await videoSample.transform({
 					width: targetWidth,
 					height: targetHeight,
@@ -391,7 +393,12 @@ class VideoEncoderWrapper {
 					flip: config.transform?.flip,
 					fit: appliedFit,
 					alpha: config.transform?.alpha,
+					_lifetime: this.transformLifetime.signal,
 				});
+				if (this.closed) {
+					transformed.close();
+					return;
+				}
 
 				// Save the output dimensions of the first frame
 				if (this.outputWidth === null || this.outputHeight === null) {
@@ -1152,6 +1159,7 @@ class VideoEncoderWrapper {
 			// This cleanup must also run when padding or flushing threw (e.g. due to an encoder error), otherwise
 			// samples, frames and encoders would be left dangling
 			this.closed = true;
+			this.transformLifetime?.abort();
 
 			this.frameRateLastSample?.close();
 			this.frameRateLastSample = null;
