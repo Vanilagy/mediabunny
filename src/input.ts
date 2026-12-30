@@ -245,7 +245,8 @@ export class Input<S extends Source = Source> extends EventEmitter<InputEvents> 
 				x => x.cacheGroup === cacheGroup && x.sourceRef.source._refCount === 1,
 			);
 
-			if (count >= MAX_SOURCE_CACHE_SIZE) {
+			// Several sources may have lost their last external reference since the previous miss.
+			for (let i = count; i >= MAX_SOURCE_CACHE_SIZE; i--) {
 				const minAgeIndex = arrayArgmin(
 					this._sourceCache,
 					x => x.cacheGroup === cacheGroup && x.sourceRef.source._refCount === 1 ? x.age : Infinity,
