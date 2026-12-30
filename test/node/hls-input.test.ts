@@ -1782,6 +1782,33 @@ test.concurrent('Packet lookup before the first segment', async () => {
 	expect(await sink.getPacket(-0.75)).toBe(null);
 });
 
+test.concurrent('Packet lookup exactly at a rounded fMP4 segment boundary', async () => {
+	const files = await writeHls({
+		segmentFormat: new Mp4OutputFormat({ fastStart: 'fragmented' }),
+		targetDuration: 1,
+		mediaTimestampBase: 0.14,
+	}, async (addVideo, addAudio) => {
+		for (let i = 0; i < 4; i++) {
+			await addVideo(i * 0.5, i % 2 === 0);
+			await addAudio(i * 0.5);
+		}
+	});
+
+	// The playlist points to the previous segment at 1s. Its last packet ends at 0.64 + 0.5, just above 1.14 in JS.
+	const playlist = new TextDecoder().decode(files.get('playlist-1.m3u8'));
+	files.set('playlist-1.m3u8', new TextEncoder().encode(playlist.replace(/#EXTINF:[^,]+,/, '#EXTINF:1.001,')));
+
+	using input = createInputFromFiles(files, 'playlist-1.m3u8');
+	const track = await input.getPrimaryAudioTrack();
+	assert(track);
+	const sink = new EncodedPacketSink(track);
+	const tick = 1 / await track.getTimeResolution();
+	expect((await sink.getPacket(1 - tick))?.timestamp).toBe(0.5);
+	expect((await sink.getPacket(1))?.timestamp).toBe(1);
+	expect((await sink.getKeyPacket(1))?.timestamp).toBe(1);
+	expect((await sink.getPacket(1 + tick))?.timestamp).toBe(1);
+});
+
 test.concurrent('Packet lookup at packet timestamps with a media offset that is a fraction of a tick', async () => {
 	using input = createHlsInput({
 		'audio.m3u8': `#EXTM3U
