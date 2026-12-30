@@ -1,6 +1,7 @@
 import { expect, test, vi } from 'vitest';
+import type { IsobmffMuxer } from '../../src/isobmff/isobmff-muxer.js';
 import { Output } from '../../src/output.js';
-import { CmafOutputFormat, HlsOutputFormat, MkvOutputFormat } from '../../src/output-format.js';
+import { CmafOutputFormat, HlsOutputFormat, MkvOutputFormat, Mp4OutputFormat } from '../../src/output-format.js';
 import { BufferTarget, PathedTarget, StreamTarget, StreamTargetChunk } from '../../src/target.js';
 import { EncodedAudioPacketSource, EncodedVideoPacketSource, TextSubtitleSource } from '../../src/media-source.js';
 import { EncodedPacket } from '../../src/packet.js';
@@ -48,6 +49,21 @@ test('Exceeding the total track count', () => {
 
 	expect(() => output.addAudioTrack(new EncodedAudioPacketSource('aac')))
 		.toThrow('Matroska does not support more than 127 tracks in total.');
+});
+
+test('Cancel releases buffered MP4 samples and unfinished output bytes', async () => {
+	const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+	const source = new EncodedVideoPacketSource('vp9');
+	output.addVideoTrack(source);
+	await output.start();
+	const writes = Array.from({ length: 10 }, (_, i) =>
+		source.add(new EncodedPacket(new Uint8Array(1024), 'key', i, 1), {
+			decoderConfig: { codec: 'vp09.00.10.08', codedWidth: 1920, codedHeight: 1080 },
+		}));
+
+	await Promise.all([...writes, output.cancel()]);
+	expect((output._muxer as IsobmffMuxer).trackDatas).toHaveLength(0);
+	expect(output.target._buffer).toBeNull();
 });
 
 test('Cancel after a failed source close', async () => {

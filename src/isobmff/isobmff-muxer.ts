@@ -273,6 +273,13 @@ export class IsobmffMuxer extends Muxer {
 			?? (format instanceof CmafOutputFormat ? Infinity : 1);
 
 		this.auxWriter.start();
+
+		void output._canceled.promise.then(async () => {
+			// Pending writes can still populate these tables. Don't block cancel() on a pending target request.
+			await this.mutex.currentPromise;
+			this.trackDatas.length = 0;
+			this.finalizedChunks.length = 0;
+		});
 	}
 
 	async start() {
