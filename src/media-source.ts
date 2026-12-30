@@ -70,6 +70,7 @@ import {
 	toInterleavedAudioFormat,
 	VideoSample,
 	VideoSamplePixelFormat,
+	VideoSampleTransformOptions,
 } from './sample';
 import {
 	AudioEncodingConfig,
@@ -274,6 +275,7 @@ class VideoEncoderWrapper {
 
 	// Frame rate normalization state
 	private frameRateLastSample: VideoSample | null = null;
+	private frameRatePendingTransform: VideoSampleTransformOptions | null = null;
 	private frameRateLastTimestamp: number | null = null;
 	private frameRateLastEndTimestamp: number | null = null;
 
@@ -364,6 +366,10 @@ class VideoEncoderWrapper {
 				|| config.transform?.force === true;
 			const needsTransform = hasTransformConfig || (isSizeChange && sizeChangeBehavior !== 'passThrough');
 
+			const frameRate = config.transform?.frameRate;
+			const alignedTimestamp = frameRate !== undefined ? floorToDivisor(videoSample.timestamp, frameRate) : null;
+			let transform: VideoSampleTransformOptions | null = null;
+
 			if (needsTransform) {
 				let targetWidth = config.transform?.width;
 				let targetHeight = config.transform?.height;
@@ -382,7 +388,7 @@ class VideoEncoderWrapper {
 					targetHeight = this.outputHeight!;
 				}
 
-				const transformed = await videoSample.transform({
+				transform = {
 					width: targetWidth,
 					height: targetHeight,
 					roundDimensionsTo: 2,
@@ -391,7 +397,28 @@ class VideoEncoderWrapper {
 					flip: config.transform?.flip,
 					fit: appliedFit,
 					alpha: config.transform?.alpha,
-				});
+				};
+			}
+
+			if (alignedTimestamp !== null && this.frameRateLastSample) {
+				if (alignedTimestamp <= this.frameRateLastTimestamp!) {
+					// Only a later gap (including padding at EOF) can still need this picture.
+					const replacement = videoSample.clone();
+					this.frameRateLastSample.close();
+					this.frameRateLastSample = replacement;
+					this.frameRatePendingTransform = transform;
+					this.frameRateLastEndTimestamp = videoSample.timestamp + videoSample.duration;
+					return;
+				}
+
+				await this.padFrameRate(alignedTimestamp, encodeOptions);
+				if (this.closed) {
+					return;
+				}
+			}
+
+			if (transform) {
+				const transformed = await videoSample.transform(transform);
 
 				// Save the output dimensions of the first frame
 				if (this.outputWidth === null || this.outputHeight === null) {
@@ -413,23 +440,11 @@ class VideoEncoderWrapper {
 				}
 			}
 
-			const frameRate = config.transform?.frameRate;
 			if (frameRate !== undefined) {
-				// Apply frame rate normalization
+				assert(alignedTimestamp !== null);
 				const originalEndTimestamp = videoSample.timestamp + videoSample.duration;
-				const alignedTimestamp = floorToDivisor(videoSample.timestamp, frameRate);
-
-				if (this.frameRateLastSample !== null) {
-					if (alignedTimestamp <= this.frameRateLastTimestamp!) {
-						// Same frame rate slot, replace stored sample with the newer one
-						this.frameRateLastSample.close();
-						this.frameRateLastSample = videoSample.clone();
-						this.frameRateLastEndTimestamp = originalEndTimestamp;
-						return;
-					} else {
-						// Pad the gap by repeating the previous frame
-						await this.padFrameRate(alignedTimestamp, encodeOptions);
-					}
+				if (this.closed) {
+					return;
 				}
 
 				// Clone if the sample is still the original, to avoid mutating it
@@ -448,6 +463,7 @@ class VideoEncoderWrapper {
 
 				this.frameRateLastSample?.close();
 				this.frameRateLastSample = videoSample.clone();
+				this.frameRatePendingTransform = null;
 				this.frameRateLastTimestamp = alignedTimestamp;
 				this.frameRateLastEndTimestamp = originalEndTimestamp;
 			}
@@ -692,7 +708,19 @@ class VideoEncoderWrapper {
 
 		const frameDifference = Math.round((until - this.frameRateLastTimestamp!) * frameRate);
 
-		for (let i = 1; i < frameDifference; i++) {
+		if (frameDifference > 1 && this.frameRatePendingTransform) {
+			using pending = this.frameRateLastSample.clone();
+			const transformed = await pending.transform(this.frameRatePendingTransform);
+			if (this.closed) {
+				transformed.close();
+				return;
+			}
+			this.frameRateLastSample.close();
+			this.frameRateLastSample = transformed;
+			this.frameRatePendingTransform = null;
+		}
+
+		for (let i = 1; i < frameDifference && !this.closed; i++) {
 			using sample = this.frameRateLastSample.clone();
 			sample.setTimestamp(this.frameRateLastTimestamp! + i / frameRate);
 			sample.setDuration(1 / frameRate);

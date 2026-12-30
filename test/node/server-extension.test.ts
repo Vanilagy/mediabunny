@@ -2222,6 +2222,42 @@ describe('Video', async () => {
 			await conversion.execute();
 		});
 
+		test('Frame rate reduction only resizes pictures used for output or padding', async () => {
+			using transform = vi.spyOn(VideoSample.prototype, 'transform');
+			const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+			const values: number[] = [];
+			const source = new VideoSampleSource({
+				codec: 'avc',
+				quality: new Quality('medium'),
+				transform: {
+					width: 64,
+					frameRate: 10,
+					process: async (sample) => {
+						const data = new Uint8Array(sample.allocationSize({ format: 'RGBX' }));
+						await sample.copyTo(data, { format: 'RGBX' });
+						values.push(Math.round(data[0]! / 40));
+						return sample;
+					},
+				},
+			});
+			output.addVideoTrack(source);
+			await output.start();
+
+			// Skip the second picture. Use the third to fill the gap and the fifth to pad the end.
+			for (const [index, timestamp] of [0, 0.02, 0.04, 0.3, 0.35].entries()) {
+				const pixels = new Uint8Array(128 * 128 * 4).fill(index * 40);
+				for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+				using sample = new VideoSample(pixels, {
+					format: 'RGBA', codedWidth: 128, codedHeight: 128, timestamp, duration: 0.15,
+				});
+				await source.add(sample);
+			}
+			await output.finalize();
+
+			expect(values).toEqual([0, 2, 2, 3, 4]);
+			expect(transform).toHaveBeenCalledTimes(4);
+		});
+
 		test('Transform keeps per-sample encode options', async () => {
 			const output = new Output({
 				format: new Mp4OutputFormat(),
