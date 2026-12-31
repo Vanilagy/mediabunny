@@ -96,6 +96,7 @@ export class HlsSegmentedInput extends SegmentedInput {
 	rootPath: string;
 	demuxer: HlsDemuxer;
 	segments: HlsSegment[] = [];
+	firstAvailableSegmentIndex = 0;
 	nextLines: string[] | null = null;
 	currentUpdateSegmentsPromise: Promise<void> | null = null;
 	streamHasEnded = false;
@@ -188,6 +189,8 @@ export class HlsSegmentedInput extends SegmentedInput {
 			this.demuxer.hasMasterPlaylist ? this.demuxer.masterPlaylistVariables : null,
 		);
 
+		const firstNewSegmentIndex = this.segments.length;
+
 		let headerRead = false;
 		let accumulatedTime = 0;
 		let accumulatedUnixTime: number | null = null;
@@ -203,6 +206,8 @@ export class HlsSegmentedInput extends SegmentedInput {
 
 		// Used for repeated parses where our job it is to only add the new segments
 		let prevLastSegment = last(this.segments) ?? null;
+		let gapRecoveryPdtPending = false;
+		let playlistFirstSequenceNumber = 0;
 
 		const parseByteRange = (content: string) => {
 			const atIndex = content.indexOf('@');
@@ -241,6 +246,13 @@ export class HlsSegmentedInput extends SegmentedInput {
 					accumulatedUnixTime = prevLastSegment.unixEpochTimestamp !== null
 						? prevLastSegment.unixEpochTimestamp + elapsed
 						: null;
+
+					if (number > prevLastSegment.sequenceNumber + 1) {
+						// There's a gap in sequence numbers. If the reloaded playlist carries a date-time, we can use
+						// it to anchor the segments we're about to add more accurately.
+						gapRecoveryPdtPending = true;
+					}
+
 					prevLastSegment = null;
 				}
 			}
@@ -484,6 +496,7 @@ export class HlsSegmentedInput extends SegmentedInput {
 					throw new Error(`Invalid EXT-X-MEDIA-SEQUENCE value '${value}'.`);
 				}
 
+				playlistFirstSequenceNumber = number;
 				setNextSequenceNumber(number);
 			} else if (line.startsWith(TAG_BYTERANGE)) {
 				const parsed = parseByteRange(line.slice(TAG_BYTERANGE.length));
@@ -513,18 +526,28 @@ export class HlsSegmentedInput extends SegmentedInput {
 				}
 
 				const dateTimeSeconds = dateTimeMs / 1000;
-				if (lastProgramDateTimeSeconds === dateTimeSeconds) {
+				if (lastProgramDateTimeSeconds === dateTimeSeconds && !gapRecoveryPdtPending) {
 					continue;
 				}
 
-				if (lastProgramDateTimeSeconds === null && this.segments.length > 0) {
+				let extrapolateFromIndex: number | null = null;
+				if (gapRecoveryPdtPending) {
+					// Only extrapolate the segments added during this reload, not segments from earlier reloads
+					extrapolateFromIndex = firstNewSegmentIndex;
+					gapRecoveryPdtPending = false;
+				} else if (lastProgramDateTimeSeconds === null && this.segments.length > 0) {
 					// "If the first EXT-X-PROGRAM-DATE-TIME tag in a Playlist appears after
 					// one or more Media Segment URIs, the client SHOULD extrapolate
 					// backward from that tag (using EXTINF durations and/or media
 					// timestamps) to associate dates with those segments."
+					extrapolateFromIndex = 0;
+				}
+
+				if (extrapolateFromIndex !== null && extrapolateFromIndex < this.segments.length) {
 					const offset = dateTimeSeconds - accumulatedTime;
 
-					for (const segment of this.segments) {
+					for (let j = extrapolateFromIndex; j < this.segments.length; j++) {
+						const segment = this.segments[j]!;
 						segment.unixEpochTimestamp = segment.timestamp + offset;
 						if (offsetTimestampsByDateTime) {
 							segment.timestamp = segment.unixEpochTimestamp;
@@ -586,19 +609,33 @@ export class HlsSegmentedInput extends SegmentedInput {
 		if (!headerRead) {
 			throw new Error('Invalid M3U8 file; no #EXTM3U header.');
 		}
+
+		if (!this.neverRemovesSegments) {
+			let firstAvailableIndex = this.firstAvailableSegmentIndex;
+			while (firstAvailableIndex < this.segments.length) {
+				const segment = this.segments[firstAvailableIndex]!;
+				if (segment.sequenceNumber === null || segment.sequenceNumber >= playlistFirstSequenceNumber) {
+					break;
+				}
+
+				firstAvailableIndex++;
+			}
+
+			this.firstAvailableSegmentIndex = firstAvailableIndex;
+		}
 	}
 
 	async getFirstSegment() {
-		if (this.segments.length === 0 && !this.streamHasEnded) {
+		if (this.firstAvailableSegmentIndex >= this.segments.length && !this.streamHasEnded) {
 			await this.runUpdateSegments();
 		}
 
-		return this.segments[0] ?? null;
+		return this.segments[this.firstAvailableSegmentIndex] ?? null;
 	}
 
 	async getSegmentAt(timestamp: number, options: SegmentRetrievalOptions) {
 		if (
-			this.segments.length === 0
+			this.firstAvailableSegmentIndex >= this.segments.length
 			&& !this.streamHasEnded
 			&& !(options.skipLiveWait && this.getRemainingWaitTimeMs() > 0)
 		) {
@@ -611,9 +648,17 @@ export class HlsSegmentedInput extends SegmentedInput {
 		let isLazy = !!options.skipLiveWait && this.getRemainingWaitTimeMs() > 0;
 
 		while (true) {
-			const index = binarySearchLessOrEqual(this.segments, playlistTimestamp, x => x.timestamp);
+			let index = binarySearchLessOrEqual(this.segments, playlistTimestamp, x => x.timestamp);
 			if (index === -1) {
 				return null;
+			}
+
+			if (index < this.firstAvailableSegmentIndex) {
+				if (this.firstAvailableSegmentIndex >= this.segments.length) {
+					return null;
+				}
+
+				index = this.firstAvailableSegmentIndex;
 			}
 
 			if (index < this.segments.length - 1 || this.streamHasEnded || isLazy) {
@@ -637,7 +682,7 @@ export class HlsSegmentedInput extends SegmentedInput {
 		const index = (segment as HlsSegment).index;
 		assert(index !== -1);
 
-		const nextIndex = index + 1;
+		let nextIndex = Math.max(index + 1, this.firstAvailableSegmentIndex);
 
 		// If we're skipping the live wait BUT there's no wait time, we're actually not lazy for the first iteration
 		let isLazy = !!options.skipLiveWait && this.getRemainingWaitTimeMs() > 0;
@@ -652,6 +697,7 @@ export class HlsSegmentedInput extends SegmentedInput {
 			}
 
 			await this.runUpdateSegments();
+			nextIndex = Math.max(nextIndex, this.firstAvailableSegmentIndex);
 
 			if (options.skipLiveWait) {
 				isLazy = true; // Definitely lazy in the next iteration
@@ -662,6 +708,10 @@ export class HlsSegmentedInput extends SegmentedInput {
 	async getPreviousSegment(segment: Segment) {
 		const index = (segment as HlsSegment).index;
 		assert(index !== -1);
+
+		if (index - 1 < this.firstAvailableSegmentIndex) {
+			return null;
+		}
 
 		return this.segments[index - 1] ?? null;
 	}
@@ -901,6 +951,11 @@ export class HlsSegmentedInput extends SegmentedInput {
 
 	listsAllSegments() {
 		return this.segments[0]!.sequenceNumber === 0 || this.neverRemovesSegments;
+	}
+
+	override isSegmentAvailable(segment: Segment) {
+		return this.segments[(segment as HlsSegment).index] === segment
+			&& (segment as HlsSegment).index >= this.firstAvailableSegmentIndex;
 	}
 
 	async getRawTimestampOffset(input: Input) {
