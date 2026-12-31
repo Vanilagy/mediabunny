@@ -2075,6 +2075,85 @@ test.concurrent('Unix time past the live edge', { timeout: 10_000 }, async () =>
 	expect(playlistRequestCount).toBe(requestCountBefore);
 });
 
+test.concurrent('Live playlist reloads at half the target duration when unchanged', { timeout: 15_000 }, async () => {
+	const files = await writeHls({
+		segmentFormat: new MpegTsOutputFormat(),
+		targetDuration: 2,
+	}, async (addVideo) => {
+		for (let i = 0; i < 32; i++) {
+			await addVideo(0.5 * i, i % 4 === 0);
+		}
+	});
+
+	const createPlaylist = (segmentCount: number, ended = false) => {
+		let playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n';
+		for (let i = 1; i <= segmentCount; i++) {
+			playlist += `#EXTINF:2,\nsegment-1-${i}.ts\n`;
+		}
+		if (ended) {
+			playlist += '#EXT-X-ENDLIST\n';
+		}
+
+		return playlist;
+	};
+
+	// The first reload is unchanged, the second adds a segment, and the third adds a segment and ends the stream.
+	const playlists = [
+		createPlaylist(2),
+		createPlaylist(2),
+		createPlaylist(3),
+		createPlaylist(4, true),
+	];
+	const playlistRequestTimes: number[] = [];
+
+	using input = new Input({
+		source: new CustomPathedSource('live.m3u8', ({ path }) => {
+			if (path !== 'live.m3u8') {
+				const bytes = files.get(path);
+				assert(bytes);
+
+				return new BufferSource(bytes);
+			}
+
+			playlistRequestTimes.push(performance.now());
+			const playlist = playlists[playlistRequestTimes.length - 1];
+			assert(playlist !== undefined);
+
+			return new BufferSource(new TextEncoder().encode(playlist));
+		}),
+		formats: ALL_FORMATS,
+	});
+
+	const videoTrack = await input.getPrimaryVideoTrack();
+	assert(videoTrack);
+	const sink = new EncodedPacketSink(videoTrack);
+
+	const lastKnownPacket = await sink.getPacket(3.5, { skipLiveWait: true });
+	assert(lastKnownPacket);
+
+	// This triggers an unchanged reload, then another reload at the reduced half-interval that adds a segment
+	const nextPacket = await sink.getNextPacket(lastKnownPacket);
+	assert(nextPacket);
+	expect(nextPacket.timestamp).toBe(4);
+	expect(playlistRequestTimes).toHaveLength(3);
+
+	const halfIntervalWait = playlistRequestTimes[2]! - playlistRequestTimes[1]!;
+	expect(halfIntervalWait).toBeGreaterThan(700);
+	expect(halfIntervalWait).toBeLessThan(1600);
+
+	// Because the last reload added segments, the next wait returns to the full target duration
+	const lastPacket = await sink.getPacket(5.5, { skipLiveWait: true });
+	assert(lastPacket);
+	const finalPacket = await sink.getNextPacket(lastPacket);
+	assert(finalPacket);
+	expect(finalPacket.timestamp).toBe(6);
+	expect(playlistRequestTimes).toHaveLength(4);
+
+	const fullIntervalWait = playlistRequestTimes[3]! - playlistRequestTimes[2]!;
+	expect(fullIntervalWait).toBeGreaterThan(1700);
+	expect(fullIntervalWait).toBeLessThan(3000);
+});
+
 const writeHls = async (
 	hlsOptions: HlsOutputFormatOptions,
 	addPackets: (
