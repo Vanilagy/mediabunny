@@ -2033,6 +2033,120 @@ test.concurrent('Live playlist reload adding date-times', { timeout: 10_000 }, a
 	expect(await videoTrack.getUnixTimeForTimestamp(2.5)).toBe(Date.UTC(2026, 0, 1) / 1000 + 0.5);
 });
 
+test.concurrent('Live playlist sliding window eviction', { timeout: 10_000 }, async () => {
+	const files = await writeHls({
+		segmentFormat: new MpegTsOutputFormat(),
+		targetDuration: 1,
+	}, async (addVideo) => {
+		for (let i = 0; i < 16; i++) {
+			await addVideo(0.5 * i, i % 2 === 0);
+		}
+	});
+
+	let playlistRequestCount = 0;
+	let reloaded = false;
+	const requestsAfterReload: string[] = [];
+	using input = new Input({
+		source: new CustomPathedSource('live.m3u8', ({ path }) => {
+			if (path !== 'live.m3u8') {
+				if (reloaded) {
+					requestsAfterReload.push(path);
+				}
+
+				const bytes = files.get(path);
+				assert(bytes);
+
+				return new BufferSource(bytes);
+			}
+
+			const firstSequenceNumber = playlistRequestCount++ === 0 ? 0 : 3;
+			let playlist = `#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:${firstSequenceNumber}\n`;
+			if (firstSequenceNumber === 0) {
+				for (let i = 1; i <= 3; i++) {
+					playlist += `#EXTINF:1,\nsegment-1-${i}.ts\n`;
+				}
+			} else {
+				reloaded = true;
+				for (let i = 4; i <= 6; i++) {
+					playlist += `#EXTINF:1,\nsegment-1-${i}.ts\n`;
+				}
+				playlist += '#EXT-X-ENDLIST\n';
+			}
+
+			return new BufferSource(new TextEncoder().encode(playlist));
+		}),
+		formats: ALL_FORMATS,
+	});
+
+	const videoTrack = await input.getPrimaryVideoTrack();
+	assert(videoTrack);
+	expect(await videoTrack.getFirstTimestamp()).toBe(0);
+
+	const sink = new EncodedPacketSink(videoTrack);
+	const lastKnownPacket = await sink.getPacket(2.5);
+	assert(lastKnownPacket);
+
+	const nextPacket = await sink.getNextPacket(lastKnownPacket);
+	assert(nextPacket);
+	expect(nextPacket.timestamp).toBe(3);
+	expect(playlistRequestCount).toBe(2);
+
+	// The first segment has been evicted, so lookup and reading from the start must use segment 3 instead
+	expect(await videoTrack.getFirstTimestamp()).toBe(3);
+	expect(await sink.getPacket(0.5)).toBe(null);
+	expect(requestsAfterReload.every(x => !['segment-1-1.ts', 'segment-1-2.ts', 'segment-1-3.ts'].includes(x))).toBe(
+		true,
+	);
+});
+
+test.concurrent('Live playlist reload recovering a sequence gap using date-times', { timeout: 10_000 }, async () => {
+	const files = await writeHls({
+		segmentFormat: new MpegTsOutputFormat(),
+		targetDuration: 1,
+	}, async (addVideo) => {
+		for (let i = 0; i < 20; i++) {
+			await addVideo(0.5 * i, i % 2 === 0);
+		}
+	});
+
+	const unixStart = Date.UTC(2026, 0, 1) / 1000;
+	let playlistRequestCount = 0;
+	using input = new Input({
+		source: new CustomPathedSource('live.m3u8', ({ path }) => {
+			if (path !== 'live.m3u8') {
+				const bytes = files.get(path);
+				assert(bytes);
+
+				return new BufferSource(bytes);
+			}
+
+			let playlist = `#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n`
+				+ `#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:00.000Z\n`
+				+ '#EXTINF:1,\nsegment-1-1.ts\n#EXTINF:1,\nsegment-1-2.ts\n';
+			if (playlistRequestCount++ > 0) {
+				playlist = `#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:6\n`
+					+ '#EXTINF:1,\nsegment-1-7.ts\n#EXTINF:1,\nsegment-1-8.ts\n'
+					+ '#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:23.000Z\n'
+					+ '#EXTINF:1,\nsegment-1-9.ts\n#EXTINF:1,\nsegment-1-10.ts\n#EXT-X-ENDLIST\n';
+			}
+
+			return new BufferSource(new TextEncoder().encode(playlist));
+		}),
+		formats: ALL_FORMATS,
+	});
+
+	const videoTrack = await input.getPrimaryVideoTrack();
+	assert(videoTrack);
+
+	// Wait until the playlist can be reloaded
+	await new Promise(resolve => setTimeout(resolve, 1100));
+
+	// The date-time tag applies to the third segment of the reload, so the first two must be extrapolated backward
+	expect(await videoTrack.getDurationFromMetadata({ skipLiveWait: true })).toBe(unixStart + 25);
+	expect(await videoTrack.getFirstTimestamp()).toBe(unixStart + 21);
+	expect(playlistRequestCount).toBe(2);
+});
+
 test.concurrent('Unix time past the live edge', { timeout: 10_000 }, async () => {
 	const files = await writeHls({
 		segmentFormat: new MpegTsOutputFormat(),

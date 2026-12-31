@@ -78,6 +78,7 @@ export abstract class SegmentedInput {
 	// Roughly maps local segment timestamps onto actual packet timestamps
 	learnedSegmentTimestampOffset: number | null = null;
 	segmentMediaOffsets = new WeakMap<Segment, Promise<number>>();
+	sequenceNumberBaselineTimestamp: number | null = null;
 
 	constructor(input: Input, path: string, trackDeclarations: SegmentedInputTrackDeclaration[] | null) {
 		this.input = input;
@@ -90,6 +91,11 @@ export abstract class SegmentedInput {
 	abstract getNextSegment(segment: Segment, options: SegmentRetrievalOptions): Promise<Segment | null>;
 	abstract getPreviousSegment(segment: Segment, options: SegmentRetrievalOptions): Promise<Segment | null>;
 	abstract getInputForSegment(segment: Segment): Input;
+
+	isSegmentAvailable(segment: Segment): boolean {
+		void segment;
+		return true;
+	}
 
 	abstract getLiveRefreshInterval(): Promise<number | null>;
 	abstract getMediaOffsetForDiscontinuity(discontinuityNumber: number): Promise<number>;
@@ -376,8 +382,10 @@ class SegmentedInputInputTrackBacking implements InputTrackBacking {
 
 		const firstSegment = await this.getFirstSegment();
 		const mediaOffset = await this.segmentedInput.getMediaOffset(segment, track.input);
+		const baselineTimestamp = this.segmentedInput.sequenceNumberBaselineTimestamp
+			??= firstSegment.timestamp;
 		// If we didn't do this then sequence numbers would exceed Number.MAX_SAFE_INTEGER for Unix-timestamped segments
-		const segmentTimestampRelativeToFirst = segment.timestamp - firstSegment.timestamp;
+		const segmentTimestampRelativeToFirst = segment.timestamp - baselineTimestamp;
 
 		const modified = packet.clone({
 			timestamp: roundToDivisor(
@@ -426,7 +434,13 @@ class SegmentedInputInputTrackBacking implements InputTrackBacking {
 	}
 
 	async getFirstSegment() {
-		this.segmentedInput.firstSegment ??= await this.segmentedInput.getFirstSegment({});
+		if (
+			!this.segmentedInput.firstSegment
+			|| !this.segmentedInput.isSegmentAvailable(this.segmentedInput.firstSegment)
+		) {
+			this.segmentedInput.firstSegment = await this.segmentedInput.getFirstSegment({});
+		}
+
 		if (!this.segmentedInput.firstSegment) {
 			throw new Error('Missing first segment, can\'t retrieve track.');
 		}
