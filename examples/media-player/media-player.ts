@@ -427,7 +427,11 @@ const getPlaybackTime = () => {
 	if (playing) {
 		// To ensure perfect audio-video sync, we always use the audio context's clock to determine playback time, even
 		// when there is no audio track.
-		return audioContext!.currentTime - audioContextStartTime! + playbackTimeAtStart;
+		// Subtract outputLatency so video/progress track what is actually heard (e.g. Bluetooth);
+		// leaving audio scheduling untouched avoids double-counting.
+		const outputLatency = Math.max(0, audioContext!.outputLatency || 0);
+		const elapsed = audioContext!.currentTime - audioContextStartTime! - outputLatency;
+		return playbackTimeAtStart + Math.max(0, elapsed);
 	} else {
 		return playbackTimeAtStart;
 	}
