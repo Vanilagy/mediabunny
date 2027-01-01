@@ -543,7 +543,7 @@ export abstract class BaseMediaSampleSink<
 		}
 
 		// The following is the "pump" process that keeps pumping packets into the decoder
-		(async () => {
+		const pumpPromise = (async () => {
 			decoder = await this._createDecoder((sample) => {
 				onQueueDequeue();
 				if (sample.timestamp >= endTimestamp) {
@@ -687,6 +687,7 @@ export abstract class BaseMediaSampleSink<
 			async return() {
 				terminate();
 				closeSamples();
+				await pumpPromise;
 
 				return { value: undefined, done: true };
 			},
@@ -774,7 +775,7 @@ export abstract class BaseMediaSampleSink<
 		}
 
 		// The following is the "pump" process that keeps pumping packets into the decoder
-		(async () => {
+		const pumpPromise = (async () => {
 			decoder = await this._createDecoder((sample) => {
 				onQueueDequeue();
 
@@ -986,6 +987,7 @@ export abstract class BaseMediaSampleSink<
 			async return() {
 				terminate();
 				closeSamples();
+				await pumpPromise;
 
 				return { value: undefined, done: true };
 			},

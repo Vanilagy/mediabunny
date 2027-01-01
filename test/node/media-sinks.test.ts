@@ -352,7 +352,7 @@ test('Timestamp iterator closes its decoder on return() while waiting for timest
 
 	await iterator.return();
 	expect(await nextPromise).toEqual({ value: undefined, done: true });
-	await vi.waitFor(() => expect(decoder.closed).toBe(true));
+	expect(decoder.closed).toBe(true);
 
 	unstall();
 });
