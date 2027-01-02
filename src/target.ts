@@ -104,6 +104,9 @@ export abstract class Target extends EventEmitter<TargetEvents> {
 
 const ARRAY_BUFFER_INITIAL_SIZE = 2 ** 16;
 const ARRAY_BUFFER_MAX_SIZE = 2 ** 32;
+// Resizable buffers can be expensive to create, as some engines allocate or reserve the entire maxByteLength up front.
+// Therefore, only switch to one when the data is large enough for the saved copies to matter.
+const ARRAY_BUFFER_RESIZABLE_THRESHOLD = 2 ** 24;
 
 /**
  * Options for {@link BufferTarget}.
@@ -138,8 +141,6 @@ export class BufferTarget extends Target {
 	/** @internal */
 	_maxPos = 0;
 	/** @internal */
-	_supportsResize: boolean;
-	/** @internal */
 	_options: BufferTargetOptions;
 
 	/** Creates a new {@link BufferTarget}. The buffer holding the data will be created and managed internally. */
@@ -155,19 +156,7 @@ export class BufferTarget extends Target {
 
 		this._options = options;
 
-		this._supportsResize = 'resize' in new ArrayBuffer(0);
-		if (this._supportsResize) {
-			try {
-				// @ts-expect-error Don't want to bump "lib" in tsconfig
-				this._buffer = new ArrayBuffer(ARRAY_BUFFER_INITIAL_SIZE, { maxByteLength: ARRAY_BUFFER_MAX_SIZE });
-			} catch {
-				this._buffer = new ArrayBuffer(ARRAY_BUFFER_INITIAL_SIZE);
-				this._supportsResize = false;
-			}
-		} else {
-			this._buffer = new ArrayBuffer(ARRAY_BUFFER_INITIAL_SIZE);
-		}
-
+		this._buffer = new ArrayBuffer(ARRAY_BUFFER_INITIAL_SIZE);
 		this._bytes = new Uint8Array(this._buffer);
 	}
 
@@ -188,14 +177,26 @@ export class BufferTarget extends Target {
 			);
 		}
 
-		if (this._supportsResize) {
-			// Use resize if it exists
+		if ('resizable' in this._buffer && this._buffer.resizable) {
 			// @ts-expect-error Don't want to bump "lib" in tsconfig
 			// eslint-disable-next-line @typescript-eslint/no-unsafe-call
 			this._buffer.resize(newLength);
 			// The Uint8Array scales automatically
 		} else {
-			const newBuffer = new ArrayBuffer(newLength);
+			let newBuffer: ArrayBuffer | null = null;
+
+			if (newLength > ARRAY_BUFFER_RESIZABLE_THRESHOLD) {
+				try {
+					// Engines without support for resizable buffers ignore the second argument
+					// @ts-expect-error Don't want to bump "lib" in tsconfig
+					newBuffer = new ArrayBuffer(newLength, { maxByteLength: ARRAY_BUFFER_MAX_SIZE });
+				} catch {
+					// Fall back to a regular buffer
+				}
+			}
+
+			newBuffer ??= new ArrayBuffer(newLength);
+
 			const newBytes = new Uint8Array(newBuffer);
 			newBytes.set(this._bytes, 0);
 

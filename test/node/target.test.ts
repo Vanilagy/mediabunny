@@ -69,6 +69,26 @@ test('BufferTarget internal buffer transfer on finalize', async () => {
 	expect([...new Uint8Array(target.buffer!)]).toEqual([1, 2, 3, 6, 7]);
 });
 
+test('BufferTarget only uses a resizable buffer for large data', async () => {
+	const target = new BufferTarget();
+	expect(target._buffer).toHaveProperty('resizable', false);
+
+	const chunk = new Uint8Array(2 ** 20);
+	for (let i = 0; i < 40; i++) {
+		target._write(chunk.fill(i + 1), i * chunk.byteLength);
+		expect(target._buffer).toHaveProperty('resizable', i >= 16);
+	}
+
+	await target._finalize();
+
+	expect(target.buffer!.byteLength).toBe(40 * chunk.byteLength);
+	const bytes = new Uint8Array(target.buffer!);
+	for (let i = 0; i < 40; i++) {
+		expect(bytes[i * chunk.byteLength]).toBe(i + 1);
+		expect(bytes[(i + 1) * chunk.byteLength - 1]).toBe(i + 1);
+	}
+});
+
 test('Tracked write starting before the tracked region', () => {
 	const writer = new Writer(new BufferTarget(), false);
 	writer.start();
