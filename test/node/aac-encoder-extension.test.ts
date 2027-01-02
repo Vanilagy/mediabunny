@@ -95,6 +95,41 @@ test('AAC encoding', async () => {
 	expect(await track.computeDuration()).toBeCloseTo(2, 1);
 });
 
+test('AAC with sound after silence', async () => {
+	registerAacEncoder();
+
+	const sampleRate = 48000;
+	const data = createSineWave(sampleRate, 1, 2);
+	data.fill(0, 0, sampleRate);
+
+	const output = new Output({
+		format: new Mp4OutputFormat(),
+		target: new BufferTarget(),
+	});
+
+	const audioSource = new AudioSampleSource({ codec: 'aac', quality: new Quality({ bitrate: 192000 }) });
+	output.addAudioTrack(audioSource);
+
+	await output.start();
+	const sample = new AudioSample({
+		data,
+		format: 'f32',
+		numberOfChannels: 1,
+		sampleRate,
+		timestamp: 0,
+	});
+	await audioSource.add(sample);
+	sample.close();
+	await output.finalize();
+
+	using input = new Input({
+		source: new BufferSource(output.target.buffer!),
+		formats: ALL_FORMATS,
+	});
+
+	expect(await input.computeDuration()).toBeCloseTo(2, 1);
+});
+
 test('AAC with huge timestamps', async () => {
 	registerAacEncoder();
 
