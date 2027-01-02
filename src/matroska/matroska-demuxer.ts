@@ -121,6 +121,8 @@ type Segment = {
 
 	metadataTags: MetadataTags;
 	metadataTagsPromise: Promise<void> | null;
+	/** Tags and Attachments elements that were skipped and only get read once the metadata tags are requested. */
+	deferredMetadataElements: { dataStartPos: number; size: number }[];
 };
 
 type SeekEntry = {
@@ -483,6 +485,7 @@ export class MatroskaDemuxer extends Demuxer {
 
 			metadataTags: {},
 			metadataTagsPromise: null,
+			deferredMetadataElements: [],
 		};
 		this.segments.push(this.currentSegment);
 
@@ -537,7 +540,6 @@ export class MatroskaDemuxer extends Demuxer {
 					this.readContiguousElements(slice);
 				}
 			} else if (id === EBMLId.Tags || id === EBMLId.Attachments) {
-				// Metadata found at the beginning of the segment, great, let's parse it
 				if (id === EBMLId.Tags) {
 					this.currentSegment.tagsSeen = true;
 				} else {
@@ -546,11 +548,18 @@ export class MatroskaDemuxer extends Demuxer {
 
 				assertDefinedSize(size);
 
-				let slice = this.reader.requestSlice(dataStartPos, size);
-				if (isThenable(slice)) slice = await slice;
+				if (this.reader.fileSize !== null && !this.reader.source._isSequential()) {
+					// Only the metadata tags need this element, and it can be huge (attached fonts, for example), so
+					// let's skip it for now
+					this.currentSegment.deferredMetadataElements.push({ dataStartPos, size });
+				} else {
+					// We might not be able to come back here later, so let's parse it right away
+					let slice = this.reader.requestSlice(dataStartPos, size);
+					if (isThenable(slice)) slice = await slice;
 
-				if (slice) {
-					this.readContiguousElements(slice);
+					if (slice) {
+						this.readContiguousElements(slice);
+					}
 				}
 			} else if (id === EBMLId.Cluster) {
 				this.currentSegment.clusterSeekStartPos = elementStartPos;
@@ -988,6 +997,15 @@ export class MatroskaDemuxer extends Demuxer {
 	}
 
 	async loadSegmentMetadata(segment: Segment) {
+		for (const { dataStartPos, size } of segment.deferredMetadataElements) {
+			let slice = this.reader.requestSlice(dataStartPos, size);
+			if (isThenable(slice)) slice = await slice;
+
+			if (slice) {
+				this.readSegmentMetadataSlice(segment, slice);
+			}
+		}
+
 		for (const seekEntry of segment.seekEntries) {
 			if (seekEntry.id === EBMLId.Tags && !segment.tagsSeen) {
 				// We need to load the tags
@@ -1018,15 +1036,7 @@ export class MatroskaDemuxer extends Demuxer {
 			let dataSlice = this.reader.requestSlice(slice.filePos, size);
 			if (isThenable(dataSlice)) dataSlice = await dataSlice;
 			if (dataSlice) {
-				// No awaiting while the segment is set, so concurrent calls can't interfere with each other
-				assert(!this.currentSegment);
-				this.currentSegment = segment;
-
-				try {
-					this.readContiguousElements(dataSlice);
-				} finally {
-					this.currentSegment = null;
-				}
+				this.readSegmentMetadataSlice(segment, dataSlice);
 			}
 
 			// Mark as seen
@@ -1035,6 +1045,18 @@ export class MatroskaDemuxer extends Demuxer {
 			} else if (seekEntry.id === EBMLId.Attachments) {
 				segment.attachmentsSeen = true;
 			}
+		}
+	}
+
+	readSegmentMetadataSlice(segment: Segment, slice: FileSlice) {
+		// No awaiting while the segment is set, so concurrent calls can't interfere with each other
+		assert(!this.currentSegment);
+		this.currentSegment = segment;
+
+		try {
+			this.readContiguousElements(slice);
+		} finally {
+			this.currentSegment = null;
 		}
 	}
 

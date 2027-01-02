@@ -2,8 +2,10 @@ import { expect, test } from 'vitest';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
+import http from 'node:http';
 import {
 	ALL_FORMATS,
+	AttachedFile,
 	BufferSource,
 	BufferTarget,
 	CustomSource,
@@ -15,7 +17,10 @@ import {
 	MATROSKA,
 	MkvOutputFormat,
 	Output,
+	ReadableStreamSource,
+	Source,
 	UnsupportedInputFormatError,
+	UrlSource,
 } from '../../src/index.js';
 import { EBMLId } from '../../src/matroska/ebml.js';
 import { assert } from '../../src/misc.js';
@@ -62,6 +67,55 @@ test('Concurrent metadata tag reads', async () => {
 	const [first, second] = await Promise.all([input.getMetadataTags(), input.getMetadataTags()]);
 	expect(first.title).toBe('Hi');
 	expect(second.title).toBe('Hi');
+});
+
+test('Attachments before the first cluster', async () => {
+	const font = new Uint8Array(4 * 2 ** 20).map((_, i) => i % 251);
+	const output = new Output({ format: new MkvOutputFormat(), target: new BufferTarget() });
+	const packetSource = new EncodedVideoPacketSource('vp8');
+	output.addVideoTrack(packetSource);
+	output.setMetadataTags({ title: 'Hi', raw: { 1234: new AttachedFile(font, 'font/ttf', 'font.ttf') } });
+	await output.start();
+	await packetSource.add(
+		new EncodedPacket(new Uint8Array(1024), 'key', 0, 1),
+		{ decoderConfig: { codec: 'vp8', codedWidth: 16, codedHeight: 16 } },
+	);
+	await output.finalize();
+	const file = new Uint8Array(output.target.buffer!);
+
+	const readTracksThenTags = async (source: Source, onTracksRead?: () => void) => {
+		using input = new Input({ source, formats: ALL_FORMATS });
+		expect(await input.getTracks()).toHaveLength(1);
+		onTracksRead?.();
+
+		const tags = await input.getMetadataTags();
+		expect(tags.title).toBe('Hi');
+		expect(Buffer.compare((tags.raw!['1234'] as AttachedFile).data, font)).toBe(0);
+	};
+
+	let bytesRead = 0;
+	await readTracksThenTags(new CustomSource({
+		getSize: () => file.byteLength,
+		read: (start, end) => {
+			bytesRead += end - start;
+			return file.subarray(start, end);
+		},
+	}), () => expect(bytesRead).toBeLessThan(2 ** 16)); // The attachment only gets read once it's needed
+
+	// Sequential sources can't go back to the attachment once it's been evicted from the cache, even if they're sized
+	const maxCacheSize = 2 ** 20;
+	await readTracksThenTags(new ReadableStreamSource(new Blob([file]).stream(), { maxCacheSize }));
+
+	const server = http.createServer((_, res) => res.writeHead(200, { 'Content-Length': file.byteLength }).end(file));
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+
+	try {
+		const { port } = server.address() as { port: number };
+		await readTracksThenTags(new UrlSource(`http://127.0.0.1:${port}/`, { maxCacheSize }));
+	} finally {
+		server.closeAllConnections();
+		server.close();
+	}
 });
 
 test('Key packet lookup past position cache entries', async () => {
